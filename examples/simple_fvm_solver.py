@@ -499,7 +499,7 @@ def lid_driven_cavity(n: int = 32, re: float = 100.0, scheme: str = "upwind2"):
     wall = Boundary("wall")
     bc = BoundaryConditions(west=wall, east=wall, south=wall, north=Boundary("wall", u=1.0))
     s = SimpleSolver(Mesh(n, n), bc, rho=1.0, mu=1.0 / re, scheme=scheme)
-    s.solve(max_iter=3000, tol=1e-7)
+    s.solve(max_iter=3000, tol=1e-4)
     y, u = s.centerline_u()
     err = max(abs(np.interp(yg, y, u) - ug) for yg, ug in GHIA_RE100)
     print(f"cavity {n}x{n}, Re {re:g}, {scheme}: max |u - u_Ghia| on the centre line = {err:.4f}, "

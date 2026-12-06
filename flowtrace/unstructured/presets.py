@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..mesh.unstructured import cartesian_mesh_2d, split_zone, stretch
+from ..mesh.unstructured import cartesian_mesh_2d, extrude_to_3d, split_zone, stretch
 from .case import BoundarySpec, UnstructuredCase
 
 
@@ -84,6 +84,22 @@ def periodic_taylor_green(n: int = 32, re: float = 10.0, dt: float = 0.05, t_end
     return mesh, case, {"kind": "taylor_green", "nu": 1.0 / re, "init": "taylor_green"}
 
 
+def periodic_beltrami(n=16, re=10.0, dt=0.025, t_end=0.25, **kw):
+    """Direct simulation of an unforced 3-D periodic Beltrami flow with analytic viscous decay."""
+    length = 2 * np.pi
+    mesh = extrude_to_3d(cartesian_mesh_2d(n, n, length, length), n, length)
+    case = UnstructuredCase(name="Decaying periodic Beltrami flow", viscosity=1/re, density=1.0,
+                            periodic=[["left", "right"], ["bottom", "top"], ["front", "back"]],
+                            scheme="skew-symmetric", unsteady=True, time_scheme="bdf2", dt=dt, t_end=t_end,
+                            inner_iterations=30, inner_tol=1e-7, **kw)
+    return mesh, case, {"kind": "beltrami", "init": "beltrami", "nu": 1/re}
+
+
+def beltrami_velocity(centres):
+    x, y, z = centres.T
+    return np.column_stack([np.sin(z)+np.cos(y), np.sin(x)+np.cos(z), np.sin(y)+np.cos(x)])
+
+
 def mixing_layer(nx: int = 120, ny: int = 60, diffusivity: float = 1e-3, **kw):
     """Two co-flowing streams (Y = 1 above, 0 below) mixing in uniform flow U = 1.
     Exact: Y = (1 + erf((y - 0.5) / sqrt(4 D x / U))) / 2 while the layer is thin."""
@@ -98,11 +114,12 @@ def mixing_layer(nx: int = 120, ny: int = 60, diffusivity: float = 1e-3, **kw):
                     "inlet-b": BoundarySpec("inlet", normal_speed=1.0, species={"tracer": 0.0}),
                     "outlet": BoundarySpec("outlet"), "top": BoundarySpec("symmetry"),
                     "bottom": BoundarySpec("symmetry")},
-        max_iter=1500, tol=1e-7, **kw)
+        max_iter=1500, tol=kw.pop("tol", 1e-7), **kw)
     return mesh, case, {"kind": "mixing_layer", "D": diffusivity}
 
 
 DESCRIPTIONS = {
+    "periodic_beltrami": ("3-D periodic Beltrami flow", "Direct viscous decay compared with the analytic velocity field."),
     "mixing_layer": ("Two-stream mixing (species transport)",
                      "Passive species diffusing between two co-flowing streams; profile vs the analytic erf "
                      "solution."),
@@ -119,6 +136,7 @@ DESCRIPTIONS = {
 }
 
 PRESETS = {
+    "periodic_beltrami": periodic_beltrami,
     "turbulent_channel": turbulent_channel,
     "flat_plate": flat_plate,
     "radiation_slab": radiation_slab,
@@ -130,13 +148,12 @@ PRESETS = {
 def apply_initial_condition(solver, info):
     """Analytic initial fields some presets need (e.g. Taylor-Green)."""
     if info.get("init") == "taylor_green":
-        xp = solver.xp
-        xc = solver.cell_centres()
-        U0 = np.stack([np.sin(xc[:, 0]) * np.cos(xc[:, 1]), -np.cos(xc[:, 0]) * np.sin(xc[:, 1])], axis=1)
-        solver.U = xp.asarray(U0, dtype=solver.dtype)
-        solver.F = solver.case.density * xp.sum(solver.fv.face_interp_vec(solver.U) * solver.fv.S, axis=1)
-        solver._old, solver._F_old = {}, []
-        solver._store_old()
+        x, y = solver.cell_centres().T
+        solver.initialize({"x-velocity": np.sin(x)*np.cos(y), "y-velocity": -np.cos(x)*np.sin(y)})
+    elif info.get("init") == "beltrami":
+        u = beltrami_velocity(solver.cell_centres())
+        solver.initialize({"x-velocity": u[:, 0], "y-velocity": u[:, 1], "z-velocity": u[:, 2],
+                           "pressure": -0.5*np.sum(u*u, axis=1)})
 
 
 def make_unstructured_preset(name: str, **params):

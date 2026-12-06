@@ -179,6 +179,13 @@ class FVMesh:
         self.d, self.db = dev(d), dev(db)
         self.w = dev(w)
         self.alpha, self.alpha_b = dev(alpha), dev(alpha_b)
+        self.triangle_boundary_offset = None
+        if dim == 2:
+            counts = np.bincount(mesh.owner, minlength=mesh.n_cells) + np.bincount(
+                mesh.neighbour[mesh.neighbour >= 0], minlength=mesh.n_cells)
+            triangles = counts[Pb] == 3
+            if triangles.any():
+                self.triangle_boundary_offset = dev((Sb / alpha_b[:, None] - db) * triangles[:, None])
         self.Tvec = dev(Tvec)
         self.alpha_h, self.alpha_b_h = alpha, alpha_b
         self.Sb_mag = dev(np.sqrt(SSb))
@@ -370,6 +377,16 @@ class FVMesh:
         if self.cu is not None:
             return self.cu.face_interp(phi, 1)
         return self.w * phi[self.P] + (1.0 - self.w) * phi[self.N]
+
+    def face_volume_flux(self, velocity):
+        if self.nat is not None and velocity.dtype == np.float64:
+            n, ptr = self._n, self.nat._p
+            u = self.nat.f64(velocity)
+            out = np.empty(self.n_if)
+            self._lib.ft_face_volume_flux(self.n_if, self.dim, ptr(n["w"]), ptr(n["P"]), ptr(n["N"]),
+                                          ptr(u), ptr(n["S"]), ptr(out))
+            return out
+        return self.xp.sum(self.face_interp_vec(velocity) * self.S, axis=1)
 
     def face_interp_vec(self, g):
         if self.nat is not None and g.dtype == np.float64:

@@ -33,6 +33,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mpi = ["mpi4py>=3.1"]
 # CPU JIT kernels (multi-core stencils)
 cpu = ["numba>=0.57", "psutil>=5.9"]
 # NVIDIA GPU backend. Pick the wheel that matches your CUDA driver

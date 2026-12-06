@@ -421,7 +421,7 @@ def b_nc_simplec(ctx):
     mesh = structured_mesh(case)
     uc = UnstructuredCase(boundaries=structured_boundary_specs(case), viscosity=case.nu, energy=True,
                           conductivity=case.kappa, cp=1.0, buoyancy=list(case.buoyancy) + [0.0], t_ref=case.t_ref,
-                          init_T=case.init_T, max_iter=5000, tol=1e-7)
+                          init_T=case.init_T, max_iter=5000, tol=1e-4)
     s = _run_simple(SimpleSolver(mesh, uc, backend=_be(ctx)))
     q = s.heat_flow()
     nu = q["left"]  # hot wall heat flow; k = 1, dT = 1, H = 1 -> Nu

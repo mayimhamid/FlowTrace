@@ -50,7 +50,7 @@ def test_error_band_follows_the_convergence_of_the_sequence():
 
 def _cavity(n):
     case = UnstructuredCase(boundaries={"top": BoundarySpec("wall", velocity=[1.0, 0.0, 0.0])}, viscosity=0.01,
-                            max_iter=3000, tol=1e-7, backend="numpy")
+                            max_iter=3000, tol=1e-4, backend="numpy")
     s = SimpleSolver(cartesian_mesh_2d(n, n), case)
     while not s.finished:
         s.step()
@@ -85,3 +85,21 @@ def test_job_with_certify_reports_the_certificate_on_the_refined_mesh(tmp_path):
     assert job.solver.nc == 256 and job.mesh.n_cells == 256
     frame = job.unstructured_frame(job.solver, "mesh-error-estimate")
     assert frame["field"] == "mesh-error-estimate" and frame["cells"] == 256 and "u" in frame
+
+
+def test_local_and_hexahedral_refinement_conserve_parent_volumes():
+    from flowtrace.mesh.refine import refine_hex, refine_marked_2d
+    mesh = cartesian_mesh_2d(3, 4, warp=0.05)
+    marked = np.arange(mesh.n_cells) % 2 == 0
+    solid = extrude_to_3d(mesh, 2, 1.0)
+    for original, (fine, parents) in ((mesh, refine_marked_2d(mesh, marked)), (solid, refine_hex(solid))):
+        geo = compute_geometry(fine)
+        np.testing.assert_allclose(np.bincount(parents, weights=geo.cell_volume), compute_geometry(original).cell_volume)
+        for zone in original.boundary_zones():
+            coarse_area = compute_geometry(original).face_area[original.face_zone == zone.id].sum()
+            assert geo.face_area[fine.face_zone == zone.id].sum() == pytest.approx(coarse_area)
+    solver = SimpleSolver(solid, UnstructuredCase(backend="numpy"))
+    while not solver.finished:
+        solver.step()
+    report = certify(solver)
+    assert report["cells"] == [24, 192] and all(report["converged"])

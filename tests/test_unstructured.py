@@ -206,19 +206,20 @@ def test_rcm_fluent_cell_data_roundtrip(tmp_path):
     np.testing.assert_array_equal(exported["temperature"], solver.T[inv])
 
 
-def test_mixed_precision_recovers_true_fp64_residual():
+@pytest.mark.parametrize("amplitude", [1.0, 1e-60, 1e60])
+def test_mixed_precision_recovers_true_fp64_residual(amplitude):
     from scipy.sparse import diags
     from flowtrace.linalg.krylov import refined_krylov
 
     diagonal = np.geomspace(1.0, 1e5, 36)
     matrix = diags([-0.35 * diagonal[1:], diagonal, 0.15 * diagonal[:-1]], [-1, 0, 1], format="csr")
-    exact = np.sin(np.arange(36))
+    exact = amplitude * np.sin(np.arange(36))
     rhs = matrix @ exact
     result, info = refined_krylov(matrix, rhs, np, lambda x: x / diagonal.astype(x.dtype),
                                   None, 1e-11, 60)
     assert info.converged
     assert np.linalg.norm(rhs - matrix @ result) / np.linalg.norm(rhs) < 1e-11
-    np.testing.assert_allclose(result, exact, atol=1e-7)
+    np.testing.assert_allclose(result / amplitude, exact / amplitude, atol=1e-7)
 
 
 def test_convection_wall_conserves_analytic_slab_heat_flow():
@@ -264,3 +265,19 @@ def test_open_heated_duct_closes_mass_and_energy_balances():
     assert solver.converged
     for balance in (solver.mass_balance(), solver.heat_flow()):
         assert abs(sum(balance.values())) / abs(balance["inlet"]) < 1e-12
+
+
+def test_three_dimensional_decaying_shear_wave_with_adaptive_bdf2():
+    nx = 12
+    mesh = extrude_to_3d(cartesian_mesh_2d(nx, 3), 2, 1.0)
+    case = UnstructuredCase(unsteady=True, dt=0.04, t_end=0.111, adaptive_cfl=0.1,
+                            periodic=[["left", "right"], ["top", "bottom"]], viscosity=0.01,
+                            time_scheme="bdf2", inner_tol=1e-10, scheme="skew-symmetric", lanes="off")
+    s = SimpleSolver(mesh, case, be)
+    x = s.cell_centres()[:, 0]
+    initial = np.sin(2*np.pi*x)
+    s.initialize({"y-velocity": initial})
+    run(s)
+    np.testing.assert_allclose(s.U[:, 1], np.exp(-4*np.pi**2*case.viscosity*case.t_end)*initial, atol=0.003)
+    assert s.time == pytest.approx(case.t_end)
+    assert s.time_step > 3

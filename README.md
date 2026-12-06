@@ -36,7 +36,7 @@ this repository.
   FlowTrace refines the mesh, solves again from the first solution and reports each pressure drop,
   wall force and heat flow as `value ± estimated discretisation error`, with the observed order and
   a map of where the mesh is too coarse. Quantities that do not converge with the mesh (singular
-  corners) are flagged instead of being given a small band. Steady 2-D cases
+  corners) are flagged instead of being given a small band. Available for steady 2-D meshes and 3-D hexahedral meshes
   ([how it works and what it does not do](docs/theory/certificate.md)).
 * **Rigorous Mathematical Foundations & Advanced Numerics:**
   * **Non-orthogonal pressure corrector loop:** Deferred correction for collocated unstructured SIMPLE/SIMPLEC, recovering strict discrete mass conservation without rebuilding the AMG hierarchy on heavily skewed meshes ($\theta > 60^\circ$).
@@ -335,9 +335,9 @@ Build the site locally with `pip install -e ".[docs]" && mkdocs serve`.
   earlier have every face reversed for Fluent: re-export them.
 * **The Fluent column of the warm-start study has not been run** (no licence was available).
   On the small 2-D proxy cases the warm start saved iterations but not wall time.
-* The pressure-correction equation has no non-orthogonal correctors. On strongly skewed meshes
-  the pressure under-relaxation must stay below about cos²θ; the automatic setting handles it
-  ([measured envelope](docs/theory/simplec.md#skewed-meshes-measured-stability-envelope)).
+* The unstructured pressure correction applies two deferred non-orthogonal sweeps by default
+  above 5 degrees of maximum face non-orthogonality. Set `n_non_ortho` to override the sweep count.
+  Strong skewness still affects conditioning and accuracy.
 * Fluent itself was not available for testing, and macOS is not tested. The GPU paths have run on
   an RTX 4060 Laptop GPU (Windows 11); everything that could not be checked is listed in
   [RELEASE_READINESS.md](RELEASE_READINESS.md).

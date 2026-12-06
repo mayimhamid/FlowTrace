@@ -127,8 +127,10 @@ class CompressibleCase:
             raise ValueError("dual-time iterations must be positive and tolerance must lie between zero and one")
         if self.limiter not in ("venkatakrishnan", "barth", "none"):
             raise ValueError("limiter must be venkatakrishnan, barth or none")
-        if self.turbulence not in ("laminar", "k-omega-sst"):
-            raise ValueError("turbulence must be laminar or k-omega-sst")
+        if self.turbulence == "smagorinsky" and self.time != "transient":
+            raise ValueError("Smagorinsky LES requires transient integration")
+        if self.turbulence not in ("laminar", "k-omega-sst", "smagorinsky"):
+            raise ValueError("turbulence must be laminar, k-omega-sst or smagorinsky")
         if self.turbulence != "laminar":
             self.viscous = True
         if self.order not in (1, 2):

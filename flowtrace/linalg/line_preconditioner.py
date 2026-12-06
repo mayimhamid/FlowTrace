@@ -7,6 +7,8 @@ Supports both CPU (Numba / NumPy) and GPU (CuPy).
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 try:
@@ -218,6 +220,30 @@ def _get_cuda_kernel():
     return _LINE_SOLVE_CUDA_KERNEL
 
 
+@lru_cache(maxsize=1)
+def _get_extract_cuda_kernel():
+    return cp.ElementwiseKernel(
+        "raw I ptr, raw J cols, raw V values, raw int32 rows, int32 width",
+        "float64 lower, float64 diag, float64 upper",
+        """
+        int row = rows[i];
+        lower = upper = 0.0;
+        diag = 1.0;
+        if (row >= 0) {
+            int j = i % width;
+            int prev = j > 0 ? rows[i-1] : -1;
+            int next = j+1 < width ? rows[i+1] : -1;
+            for (I k = ptr[row]; k < ptr[row+1]; ++k) {
+                J col = cols[k];
+                if (col == row) diag = values[k];
+                else if (col == prev) lower = values[k];
+                else if (col == next) upper = values[k];
+            }
+        }
+        """, "flowtrace_line_extract",
+    )
+
+
 class LineImplicitPreconditioner:
     """
     Hybrid Line-Implicit / Point-Jacobi Preconditioner for high-aspect-ratio
@@ -226,7 +252,10 @@ class LineImplicitPreconditioner:
 
     def __init__(self, n_cells: int, lines_list: list[np.ndarray], backend: str = "cpu"):
         self.n_cells = n_cells
-        self.backend = backend
+        if backend not in ("cpu", "gpu"):
+            raise ValueError("backend must be cpu or gpu")
+        self.backend = "cpu" if backend == "gpu" and not HAS_CUPY else backend
+        lines_list = [np.asarray(line) for line in lines_list if len(line)]
         self.n_lines = len(lines_list)
         self.max_len = max((len(line) for line in lines_list), default=0)
 
@@ -235,6 +264,11 @@ class LineImplicitPreconditioner:
         in_line = np.zeros(n_cells, dtype=bool)
 
         for k, line in enumerate(lines_list):
+            if (line.ndim != 1 or not np.issubdtype(line.dtype, np.integer)
+                    or np.any(line < 0) or np.any(line >= n_cells)):
+                raise ValueError("line contains invalid cell indices")
+            if in_line[line].any() or np.unique(line).size != line.size:
+                raise ValueError("line cells must be disjoint")
             L = len(line)
             line_lengths[k] = L
             lines_idx[k, :L] = line
@@ -258,7 +292,7 @@ class LineImplicitPreconditioner:
 
     def update(self, csr_indptr, csr_indices, csr_data, diag_full) -> None:
         """Updates tridiagonal blocks and isotropic diagonal inverses from CSR matrix."""
-        self.inv_diag_iso = 1.0 / diag_full[self.iso_cells]
+        self.inv_diag_iso = 1.0 / self.xp.asarray(diag_full)[self.iso_cells]
 
         if self.n_lines == 0:
             return
@@ -275,35 +309,14 @@ class LineImplicitPreconditioner:
                 self.upper,
             )
         else:
-            rows = self.lines_idx
-            valid = rows >= 0
-            safe_rows = cp.where(valid, rows, 0)
-            self.diag = cp.where(valid, diag_full[safe_rows], 1.0)
-
-            self.lower.fill(0.0)
-            self.upper.fill(0.0)
-            indptr_cpu = cp.asnumpy(csr_indptr) if hasattr(csr_indptr, "get") else np.asarray(csr_indptr)
-            indices_cpu = cp.asnumpy(csr_indices) if hasattr(csr_indices, "get") else np.asarray(csr_indices)
-            data_cpu = cp.asnumpy(csr_data) if hasattr(csr_data, "get") else np.asarray(csr_data)
-            l_cpu = np.zeros((self.n_lines, self.max_len), dtype=np.float64)
-            d_cpu = np.ones((self.n_lines, self.max_len), dtype=np.float64)
-            u_cpu = np.zeros((self.n_lines, self.max_len), dtype=np.float64)
-            _extract_tridiag_cpu(
-                indptr_cpu,
-                indices_cpu,
-                data_cpu,
-                cp.asnumpy(self.lines_idx) if hasattr(self.lines_idx, "get") else np.asarray(self.lines_idx),
-                cp.asnumpy(self.line_lengths) if hasattr(self.line_lengths, "get") else np.asarray(self.line_lengths),
-                l_cpu,
-                d_cpu,
-                u_cpu,
-            )
-            self.lower = cp.asarray(l_cpu)
-            self.diag = cp.asarray(d_cpu)
-            self.upper = cp.asarray(u_cpu)
+            kernel = _get_extract_cuda_kernel()
+            kernel(cp.asarray(csr_indptr), cp.asarray(csr_indices), cp.asarray(csr_data),
+                   self.lines_idx, np.int32(self.max_len), self.lower, self.diag, self.upper)
 
     def apply(self, r):
         """Computes z = M^{-1} r."""
+        if self.backend == "gpu":
+            r = cp.ascontiguousarray(r, dtype=cp.float64)
         z = self.xp.empty_like(r)
         z[self.iso_cells] = r[self.iso_cells] * self.inv_diag_iso
 
@@ -326,22 +339,23 @@ class LineImplicitPreconditioner:
             threads = 128
             blocks = (self.n_lines + threads - 1) // threads
             kernel = _get_cuda_kernel()
-            if kernel is not None:
-                kernel(
-                    (blocks,),
-                    (threads,),
-                    (
-                        self.lower,
-                        self.diag,
-                        self.upper,
-                        self.lines_idx,
-                        self.line_lengths,
-                        r,
-                        z,
-                        self.c_prime,
-                        self.d_prime,
-                        self.n_lines,
-                        self.max_len,
-                    ),
-                )
+            if kernel is None:
+                raise RuntimeError("CUDA line solve kernel unavailable")
+            kernel(
+                (blocks,),
+                (threads,),
+                (
+                    self.lower,
+                    self.diag,
+                    self.upper,
+                    self.lines_idx,
+                    self.line_lengths,
+                    r,
+                    z,
+                    self.c_prime,
+                    self.d_prime,
+                    self.n_lines,
+                    self.max_len,
+                ),
+            )
         return z

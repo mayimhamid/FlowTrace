@@ -1,9 +1,9 @@
 {
  "meta": {
-  "date": "2026-10-26T20:20:30",
+  "date": "2026-11-24T23:53:04",
   "flowtrace": "0.3.0",
   "python": "3.13.17",
-  "os": "Linux-6.18.44-fc-v153-x86_64-with-glibc2.39",
+  "os": "Windows-11-10.0.26300-SP0",
   "files": {
    "mixing_elbow.msh.h5": {
     "sha256": "0e449d741dd7cdc48aa3f75e19f1f99281972b9f8d4637da2d1a6be25f9e2cb0"

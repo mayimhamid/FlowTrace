@@ -1,4 +1,4 @@
-Measured 2026-10-26T20:20:30 with FlowTrace 0.3.0, Python 3.13.17, Linux-6.18.44-fc-v153-x86_64-with-glibc2.39.
+Measured 2026-11-24T23:53:04 with FlowTrace 0.3.0, Python 3.13.17, Windows-11-10.0.26300-SP0.
 Reference files: PyFluent mixing-elbow example, ansys/example-data (MIT licence, Copyright Synopsys, Inc. and ANSYS, Inc.); SHA-256 in `flowtrace/validation/fluent_files.py`.
 
 | Property | Measured | Result |

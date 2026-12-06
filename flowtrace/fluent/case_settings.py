@@ -163,7 +163,8 @@ def compressible_spec(mesh, settings: dict) -> Tuple[dict, List[str]]:
     gas = {"gamma": cp / (cp - R), "R": R, "mu": float(mat.get("viscosity", 1.7894e-5))}
     if "conductivity" in mat and mat["conductivity"] > 0:
         gas["prandtl"] = gas["mu"] * cp / mat["conductivity"]
-    notes.append(f"gas: gamma = {gas['gamma']:.4g}, R = {R:.5g} J/(kg K), mu = {gas['mu']:.4g} Pa s (from the case's material '{mat.get('name')}')")
+    notes.append(f"gas: gamma = {gas['gamma']:.4g}, R = {R:.5g} J/(kg K), mu = {gas['mu']:.4g} Pa s "
+                 f"(from the case's material '{mat.get('name')}')")
     turb = models.get("turbulence", "laminar")
     spec: dict = {"gas": gas, "boundaries": {}}
     if turb == "inviscid":
@@ -173,7 +174,8 @@ def compressible_spec(mesh, settings: dict) -> Tuple[dict, List[str]]:
     else:
         spec["turbulence"] = "k-omega-sst"
         if turb != "k-omega-sst":
-            notes.append(f"turbulence model '{turb}' of the case is not available in the density-based solver: k-omega SST is used")
+            notes.append(f"turbulence model '{turb}' of the case is not available in the "
+                         "density-based solver: k-omega SST is used")
     has_axis = any(z.type == "axis" for z in mesh.boundary_zones())
     if mesh.dim == 2 and (models.get("axisymmetric") or has_axis):
         spec["axisymmetric"] = True
@@ -201,7 +203,8 @@ def compressible_spec(mesh, settings: dict) -> Tuple[dict, List[str]]:
                 bc["direction"] = s["direction"]
             p_ref.append(bc.get("p", 101325.0))
             T_ref.append(bc.get("T", 300.0))
-            notes.append(f"{z.name}: far field, Mach {bc.get('mach', 0.0):.4g}, p = {bc.get('p', 101325.0):.6g} Pa, T = {bc.get('T', 300.0):.5g} K")
+            notes.append(f"{z.name}: far field, Mach {bc.get('mach', 0.0):.4g}, p = {bc.get('p', 101325.0):.6g} Pa, "
+                         f"T = {bc.get('T', 300.0):.5g} K")
         elif kind == "velocity-inlet":
             if "speed" in s:
                 bc["velocity"] = None  # set from the face normals by the caller

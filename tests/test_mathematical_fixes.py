@@ -209,3 +209,26 @@ def test_compute_gci_certificate():
     assert abs(report.observed_order - 2.0) < 1e-4
     assert abs(report.extrapolated_value - 10.0) < 1e-4
     assert report.convergence_regime == "ASYMPTOTIC_MONOTONIC"
+
+
+def test_gci_plateau_requires_agreement_of_both_differences():
+    for values in ((100, 100, 150), (100, 150, 150)):
+        report = compute_gci_certificate(*values, 2, 2)
+        assert report.convergence_regime == "INDETERMINATE"
+        assert np.isnan(report.gci_fine_pct)
+    assert compute_gci_certificate(100, 100, 100, 2, 2).convergence_regime == "EXACT_CONVERGED"
+
+
+def test_gci_regime_uses_observed_order_not_a_tautological_ratio():
+    # f = 10 + 2 h^4 on h = 1, 2, 4: monotone, but at twice the formal order -> not asymptotic
+    fast = compute_gci_certificate(12.0, 42.0, 522.0, 2.0, 2.0, formal_order=2.0)
+    assert abs(fast.observed_order - 4.0) < 1e-6
+    assert fast.convergence_regime == "PRE_ASYMPTOTIC"
+    assert abs(fast.asymptotic_ratio - 2.0) < 1e-6
+    # outside the asymptotic range Roache's safety factor 3 applies instead of 1.25
+    assert abs(fast.gci_fine_pct - 100 * 3.0 * (30.0 / 12.0) / 15.0) < 1e-6
+    # f = 10 + 2 sqrt(h) on h = 1, 4, 16: order 0.5 for a second-order scheme
+    slow = compute_gci_certificate(12.0, 14.0, 18.0, 4.0, 4.0, formal_order=2.0)
+    assert abs(slow.observed_order - 0.5) < 1e-6
+    assert slow.convergence_regime == "PRE_ASYMPTOTIC"
+

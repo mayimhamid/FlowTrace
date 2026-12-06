@@ -38,7 +38,19 @@ inline double dot(int64_t n, const double* a, const double* b) {
 
 extern "C" {
 
-int ft_abi_version(void) { return 2; }
+void ft_face_volume_flux(int64_t nf, int64_t dim, const double* w, const int64_t* P, const int64_t* N,
+                         const double* U, const double* S, double* out) {
+#pragma omp parallel for schedule(static) if (nf > PAR_MIN)
+    for (int64_t f = 0; f < nf; ++f) {
+        double flux = 0;
+        for (int64_t d = 0; d < dim; ++d) {
+            flux += S[f*dim+d] * (w[f]*U[P[f]*dim+d] + (1-w[f])*U[N[f]*dim+d]);
+        }
+        out[f] = flux;
+    }
+}
+
+int ft_abi_version(void) { return 3; }
 
 int ft_max_threads(void) {
 #ifdef _OPENMP

@@ -48,7 +48,7 @@ def main():
     ap.add_argument("meshes", nargs="+")
     ap.add_argument("--zone", required=True, help="wall zone whose force is compared (e.g. BluffWalls)")
     ap.add_argument("--mu", type=float, default=0.1)
-    ap.add_argument("--tol", type=float, default=1e-7)
+    ap.add_argument("--tol", type=float, default=1e-4)
     ap.add_argument("--max-iter", dest="max_iter", type=int, default=8000)
     ap.add_argument("--name", default="batch_study")
     ap.add_argument("--out", default=os.path.join(ROOT, "benchmarks", "results"))

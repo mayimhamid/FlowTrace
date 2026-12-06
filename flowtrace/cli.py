@@ -186,7 +186,8 @@ def _case_from_args(args, name):
                             radiation=args.radiation, absorption=args.absorption,
                             periodic_pressure_gradient=[float(x) for x in args.dpdx.split(",")] + [0.0] * 2
                             if args.dpdx else [0.0, 0.0, 0.0],
-                            unsteady=args.unsteady, dt=args.dt, t_end=args.t_end, inner_iterations=args.inner,
+                            unsteady=args.unsteady, dt=args.dt, adaptive_cfl=args.adaptive_cfl, t_end=args.t_end,
+                            inner_iterations=args.inner,
                             species=[x for x in (args.species or "").split(",") if x],
                             species_diffusivity=args.diffusivity)
 
@@ -260,7 +261,13 @@ def cmd_batch(args):
                 case[k] = v
             jobs.append(BatchJob(name=name, mesh=os.path.abspath(path), case=case,
                                  out_dir=os.path.abspath(args.out) if args.out else ""))
-    res = run_batch(jobs, cpu_workers=args.cpu_workers, use_gpu=False if args.no_gpu else None)
+    if args.mpi:
+        from .runtime.batch import run_mpi_batch
+        res = run_mpi_batch(jobs)
+        if res is None:
+            return
+    else:
+        res = run_batch(jobs, cpu_workers=args.cpu_workers, use_gpu=False if args.no_gpu else None)
     print()
     print(f"{'case':<40} {'device':<6} {'cells':>8} {'its':>6} {'conv':>5} {'s':>7}  forces on walls (total)")
     for r in res["results"]:
@@ -315,7 +322,8 @@ def cmd_case(args):
             _print_log(ev, args)
         elif ev.get("type") == "residuals" and time.time() - last > 1.0:
             last = time.time()
-            print(f"it {ev['step']:>6}  " + "  ".join(f"{k}={v:.2e}" if v is not None else f"{k}=nan" for k, v in ev["scaled"].items()))
+            values = (f"{k}={v:.2e}" if v is not None else f"{k}=nan" for k, v in ev["scaled"].items())
+            print(f"it {ev['step']:>6}  " + "  ".join(values))
         elif ev.get("type") == "status" and ev["status"] in ("converged", "finished", "stopped", "error"):
             print(f"status: {ev['status']}")
     job.join()
@@ -358,7 +366,8 @@ def cmd_solve(args):
             _print_log(ev, args)
         elif ev.get("type") == "residuals" and time.time() - last > 1.0:
             last = time.time()
-            print(f"it {ev['step']:>6}  " + "  ".join(f"{k}={v:.2e}" if v is not None else f"{k}=nan" for k, v in ev["scaled"].items()))
+            values = (f"{k}={v:.2e}" if v is not None else f"{k}=nan" for k, v in ev["scaled"].items())
+            print(f"it {ev['step']:>6}  " + "  ".join(values))
         elif ev.get("type") == "status" and ev["status"] in ("converged", "finished", "stopped", "error"):
             print(f"status: {ev['status']}")
     job.join()
@@ -519,8 +528,9 @@ def main(argv=None):
     p.add_argument("--max", type=int, default=400)
     p.set_defaults(func=cmd_h5_inspect)
 
-    def physics_args(p):
-        p.add_argument("path")
+    def physics_args(p, single_mesh=True):
+        if single_mesh:
+            p.add_argument("path")
         p.add_argument("--bc", action="append", help="zone=kind[:values[:T|q]]  e.g. inlet=inlet:1.0:T300  lid=wall:1,0")
         p.add_argument("--rho", type=float, default=1.0)
         p.add_argument("--mu", type=float, default=0.01)
@@ -534,6 +544,7 @@ def main(argv=None):
         p.add_argument("--radiation", default="off", choices=["off", "p1"])
         p.add_argument("--absorption", type=float, default=1.0, help="P-1 absorption coefficient (1/m)")
         p.add_argument("--dpdx", help="mean pressure gradient driving periodic flow, e.g. -1,0")
+        p.add_argument("--adaptive-cfl", type=float, help="limit transient step size by cell face throughput")
         p.add_argument("--unsteady", action="store_true", help="transient (BDF2) instead of steady")
         p.add_argument("--dt", type=float, default=0.01)
         p.add_argument("--t-end", dest="t_end", type=float, default=1.0)
@@ -562,7 +573,7 @@ def main(argv=None):
                    help="after a compressible run, compare the fields cell by cell with a Fluent data file of the same mesh")
     p.add_argument("--certify", type=int, nargs="?", const=2, default=0, choices=[0, 2, 3], metavar="LEVELS",
                    help="mesh certificate: refine the mesh, solve again and report every result with an estimated "
-                        "discretisation-error band (2 levels, or 3 for the observed order); steady 2-D cases")
+                        "discretisation-error band (2 levels, or 3 for the observed order); steady 2-D and hexahedral 3-D cases")
     p.add_argument("--units", default="auto", choices=["auto", "m", "cm", "mm", "in"],
                    help="length unit of the mesh (Fluent: General > Scale); 'auto' (default) reads an extent of 100 or "
                         "more as millimetres, scales the mesh and says so; give 'm' to keep the file as it is")
@@ -575,7 +586,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_compressible)
     p = sub.add_parser("case", help="run a built-in Fluent-style case (SST channel, flat plate, P-1 slab, ...)")
     p.add_argument("preset", choices=["turbulent_channel", "flat_plate", "radiation_slab", "periodic_taylor_green",
-                                      "mixing_layer"])
+                                      "mixing_layer", "periodic_beltrami"])
     p.add_argument("--param", action="append", help="preset parameter, e.g. re_tau=590")
     p.add_argument("--max-iter", dest="max_iter", type=int)
     p.add_argument("--backend", default="auto")
@@ -583,9 +594,10 @@ def main(argv=None):
     p.set_defaults(func=cmd_case)
     p = sub.add_parser("batch", help="solve many meshes / parameter sets at once on every CPU core and the GPU")
     p.add_argument("paths", nargs="+", help="Fluent meshes/cases")
-    physics_args(p)
+    physics_args(p, single_mesh=False)
     p.add_argument("--set", action="append", help="sweep a case parameter: key=v1,v2,..  (e.g. viscosity=0.1,0.05)")
     p.add_argument("--out", default="", help="write <case>.ip, <case>.npz and batch.json here")
+    p.add_argument("--mpi", action="store_true", help="distribute independent CPU cases across MPI ranks")
     p.add_argument("--cpu-workers", dest="cpu_workers", type=int, default=None,
                    help="concurrent CPU cases (default: physical cores, minus one when a GPU is used)")
     p.add_argument("--no-gpu", dest="no_gpu", action="store_true")

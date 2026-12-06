@@ -135,6 +135,7 @@ class UnstructuredCase:
     periodic_pressure_gradient: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])  # mean dp/dx
     # --- transient (Fluent: General > Time > Transient) ---
     unsteady: bool = False
+    adaptive_cfl: Optional[float] = None
     dt: float = 0.01
     t_end: float = 1.0
     time_scheme: str = "bdf2"  # euler | bdf2
@@ -158,6 +159,8 @@ class UnstructuredCase:
     gpu_krylov: str = "auto"  # auto | device
 
     def __post_init__(self):
+        if self.adaptive_cfl is not None and not (self.unsteady and self.adaptive_cfl > 0 and self.dt > 0):
+            raise ValueError("adaptive_cfl requires a transient case with positive CFL and dt")
         if self.precision not in ("fp32", "fp64", "mixed"):
             raise ValueError("precision must be fp32, fp64 or mixed")
         if self.gpu_krylov not in ("auto", "device"):

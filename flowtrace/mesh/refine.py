@@ -79,3 +79,129 @@ def refine_2d(mesh: UnstructuredMesh) -> Tuple[UnstructuredMesh, np.ndarray]:
     perm = np.argsort(cz, kind="stable")
     out = sort_faces_by_zone(_renumber_cells(out, cz, out.zones))
     return out, cell_of[perm]
+
+def refine_hex(mesh):
+    """Split each hexahedron into eight children sharing edge and face midpoints."""
+    if mesh.dim != 3 or mesh.periodic or np.any(np.diff(mesh.face_ptr) != 4):
+        raise NotImplementedError("3-D refinement requires non-periodic hexahedra")
+    faces = mesh.face_nodes.reshape(-1, 4)
+    edges = np.sort(np.stack((faces, np.roll(faces, -1, axis=1)), axis=-1), axis=-1)
+    pairs, inverse = np.unique(edges.reshape(-1, 2), axis=0, return_inverse=True)
+    mid = mesh.n_nodes + inverse.reshape(-1, 4)
+    centre = mesh.n_nodes + len(pairs) + np.arange(mesh.n_faces)
+    cell_offset = int(centre[-1]) + 1
+    geo = compute_geometry(mesh)
+    nodes = np.vstack((mesh.nodes, mesh.nodes[pairs].mean(axis=1), mesh.nodes[faces].mean(axis=1), geo.cell_centre))
+    corners = {}
+    side_faces = {}
+    parents = []
+    polygons, owners, neighbours, zones = [], [], [], []
+    interior = next((z.id for z in mesh.face_zones() if z.type == "interior"), None)
+    new_zones = dict(mesh.zones)
+    if interior is None:
+        interior = max(new_zones) + 1
+        new_zones[interior] = Zone(interior, "interior-refined", "interior", "face")
+
+    def child(parent, vertex):
+        key = (parent, vertex)
+        if key not in corners:
+            corners[key] = len(parents)
+            parents.append(parent)
+        return corners[key]
+
+    for f, face in enumerate(faces):
+        p, n = mesh.owner[f], mesh.neighbour[f]
+        for j, v in enumerate(face):
+            polygons.append([v, mid[f, j], centre[f], mid[f, j-1]])
+            owners.append(child(p, v))
+            neighbours.append(child(n, v) if n >= 0 else -1)
+            zones.append(mesh.face_zone[f])
+            for parent in (p, n):
+                if parent < 0:
+                    continue
+                key = (parent, mid[f, j])
+                if key not in side_faces:
+                    side_faces[key] = centre[f]
+                    continue
+                quad = [mid[f, j], side_faces.pop(key), cell_offset + parent, centre[f]]
+                a, b = pairs[mid[f, j] - mesh.n_nodes]
+                normal = np.cross(nodes[quad[2]] - nodes[quad[0]], nodes[quad[3]] - nodes[quad[1]])
+                if np.dot(normal, mesh.nodes[b] - mesh.nodes[a]) < 0:
+                    quad.reverse()
+                polygons.append(quad)
+                owners.append(child(parent, a))
+                neighbours.append(child(parent, b))
+                zones.append(interior)
+    parents = np.asarray(parents)
+    if side_faces or np.any(np.bincount(parents, minlength=mesh.n_cells) != 8):
+        raise ValueError("3-D certificate requires closed hexahedral cells")
+    cz = mesh.cell_zone[parents]
+    out = UnstructuredMesh(dim=3, nodes=nodes, face_ptr=4*np.arange(len(polygons)+1),
+                           face_nodes=np.asarray(polygons).ravel(), owner=np.asarray(owners),
+                           neighbour=np.asarray(neighbours), face_zone=np.asarray(zones), n_cells=len(parents),
+                           cell_zone=cz, zones=new_zones, name=mesh.name + "-refined")
+    return sort_faces_by_zone(_renumber_cells(out, cz, new_zones)), parents[np.argsort(cz, kind="stable")]
+
+
+def refine_marked_2d(mesh, marked):
+    """Split marked convex polygons into triangles without hanging faces; return the child-parent map."""
+    marked = np.asarray(marked)
+    if mesh.dim != 2 or mesh.periodic:
+        raise ValueError("local refinement requires a nonperiodic 2-D mesh")
+    if marked.dtype != bool or marked.shape != (mesh.n_cells,):
+        raise ValueError("marked must be a boolean mask in original cell order")
+    if not marked.any():
+        return mesh, np.arange(mesh.n_cells)
+    ptr, loops = mesh.cell_polygons_2d()
+    edges = mesh.face_nodes.reshape(-1, 2)
+    centres = compute_geometry(mesh).cell_centre[marked]
+    centre = mesh.n_nodes + np.cumsum(marked) - 1
+    counts = np.where(marked, np.diff(ptr), 1)
+    offsets = np.cumsum(counts) - counts
+    parents = np.repeat(np.arange(mesh.n_cells), counts)
+    children = {}
+    extra_faces, owner, neighbour = [], [], []
+    nodes = np.vstack((mesh.nodes, centres))
+    for c in np.flatnonzero(marked):
+        vertices = loops[ptr[c]:ptr[c+1]]
+        for j, v in enumerate(vertices):
+            w = vertices[(j+1) % len(vertices)]
+            edge = nodes[w] - nodes[v]
+            radius = nodes[centre[c]] - nodes[v]
+            if edge[0]*radius[1] - edge[1]*radius[0] <= 0:
+                raise ValueError("marked polygon is not star-shaped about its centroid")
+            children[c, v] = offsets[c] + j
+            extra_faces.append((v, centre[c]))
+            owner.append(offsets[c] + (j-1) % len(vertices))
+            neighbour.append(offsets[c] + j)
+    owners = [children.get((c, v), offsets[c]) for c, (v, _) in zip(mesh.owner, edges)]
+    neighbours = [children.get((c, w), offsets[c]) if c >= 0 else -1 for c, (_, w) in zip(mesh.neighbour, edges)]
+    zones = dict(mesh.zones)
+    interior = next((z.id for z in mesh.face_zones() if z.type == "interior"), None)
+    if interior is None:
+        interior = max(zones) + 1
+        zones[interior] = Zone(interior, "interior-refined", "interior", "face")
+    faces = np.vstack((edges, extra_faces))
+    cz = mesh.cell_zone[parents]
+    fine = UnstructuredMesh(dim=2, nodes=nodes, face_ptr=2*np.arange(len(faces)+1), face_nodes=faces.ravel(),
+                            owner=np.asarray(owners+owner), neighbour=np.asarray(neighbours+neighbour),
+                            face_zone=np.r_[mesh.face_zone, np.full(len(owner), interior)], n_cells=len(parents),
+                            cell_zone=cz, zones=zones, name=mesh.name+"-adaptive")
+    return sort_faces_by_zone(_renumber_cells(fine, cz, zones)), parents[np.argsort(cz, kind="stable")]
+
+
+def adapt_velocity_mesh(mesh, velocity, relative_jump):
+    """Mark both sides of large interior velocity jumps and locally refine their cells."""
+    velocity = np.asarray(velocity)
+    if velocity.shape != (mesh.n_cells, mesh.dim) or not np.isfinite(velocity).all():
+        raise ValueError("velocity must be a finite cell vector in original mesh order")
+    if not np.isfinite(relative_jump) or relative_jump <= 0:
+        raise ValueError("relative_jump must be positive and finite")
+    interior = mesh.neighbour >= 0
+    p, n = mesh.owner[interior], mesh.neighbour[interior]
+    jump = np.linalg.norm(velocity[p] - velocity[n], axis=1)
+    threshold = relative_jump * np.linalg.norm(velocity, axis=1).max()
+    marked = np.zeros(mesh.n_cells, dtype=bool)
+    marked[p[jump > threshold]] = True
+    marked[n[jump > threshold]] = True
+    return refine_marked_2d(mesh, marked)

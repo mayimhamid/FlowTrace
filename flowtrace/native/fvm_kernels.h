@@ -24,6 +24,9 @@
 extern "C" {
 #endif
 
+FT_API void ft_face_volume_flux(int64_t nf, int64_t dim, const double* w, const int64_t* P, const int64_t* N,
+                         const double* U, const double* S, double* out);
+
 FT_API int ft_abi_version(void);
 FT_API int ft_max_threads(void);
 /* OpenMP team size for parallel regions started by the CALLING thread only (per-thread ICV):

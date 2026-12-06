@@ -214,7 +214,7 @@ def device_krylov(A, b, xp, M, x0, tol, maxiter, *, symmetric=False, project=Non
 def refined_krylov(A, b, xp, M, x0, tol, maxiter, *, symmetric=False, project=None, relative_to_initial=False,
                   device=False):
     """FP32 inner solves with FP64 residuals, updates and FP64 recovery."""
-    A32 = getattr(A, "csr", A).astype(xp.float32)
+    A32 = None
 
     def solve(operator, rhs, guess, target, limit):
         matvec = lambda v: operator @ v
@@ -238,9 +238,14 @@ def refined_krylov(A, b, xp, M, x0, tol, maxiter, *, symmetric=False, project=No
     for _ in range(3):
         if previous <= target or count >= maxiter:
             break
-        correction, info = solve(A32, residual.astype(xp.float32), None, max(tol * 0.25, 1e-4), maxiter - count)
+        if A32 is None:
+            A32 = getattr(A, "csr", A).astype(xp.float32)
+        # Normalise in FP64 before casting small or large physical residuals.
+        magnitude = xp.max(xp.abs(residual))
+        inner_rhs = (residual / magnitude).astype(xp.float32)
+        correction, info = solve(A32, inner_rhs, None, max(tol * 0.25, 1e-4), maxiter - count)
         count += info.iterations
-        candidate = x + correction.astype(x.dtype)
+        candidate = x + magnitude * correction.astype(x.dtype)
         residual = b - A @ candidate
         error = float(xp.linalg.norm(project(residual) if project is not None else residual))
         if not math.isfinite(error) or error >= 0.95 * previous:

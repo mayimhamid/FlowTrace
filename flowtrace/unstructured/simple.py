@@ -182,7 +182,7 @@ class SimpleSolver:
         self._lane_notes = []
         self._amg = None
         self._amg_age = 10 ** 9
-        self.amg_rebuild = 10
+        self.amg_rebuild = 30
         self.last_linear = {}
         self._gp = self._gp_eff = self._gU = self._gT = None  # lagged gradients for boundary reconstruction
         self.external_energy = False  # True when a conjugate (fluid+solid) solver owns the energy equation
@@ -202,7 +202,7 @@ class SimpleSolver:
         self.p = xp.zeros(self.nc, dtype=self.dtype)
         self.T = xp.full(self.nc, case.init_T, dtype=self.dtype) if self.energy else None
         ub = self._velocity_bvals(self.U)
-        self.F = case.density * xp.sum(fv.face_interp_vec(self.U) * fv.S, axis=1)
+        self.F = case.density * fv.face_volume_flux(self.U)
         self.Fb = self._boundary_flux_fixed(ub)
         self.mom_source = None  # (nc, dim), integrated over each cell
         self._momentum_forcing = None
@@ -220,11 +220,14 @@ class SimpleSolver:
             self.rad = P1Model(self)
         # transient bookkeeping
         self.time = 0.0
+        self._step_dt = min(case.dt, case.t_end) if case.adaptive_cfl is not None else case.dt
+        self._previous_dt = None
         self.time_step = 0
         self.inner = 0
         self._old: Dict[str, tuple] = {}
         self._face_flux_history: list = []
         if case.unsteady:
+            self._limit_step_dt()
             self._store_old()
         # a user-set relaxation is left alone; transient runs restart every time step from a larger
         # residual than the previous step's converged inner iterations, which a growth test would misread
@@ -252,9 +255,14 @@ class SimpleSolver:
         if self.energy and "temperature" in fields:
             self.T = xp.asarray(self.fv.to_internal(np.asarray(fields["temperature"], dtype=np.float64)), dtype=self.dtype)
         ub = self._velocity_bvals(self.U)
-        self.F = self.case.density * xp.sum(self.fv.face_interp_vec(self.U) * self.fv.S, axis=1)
+        self.F = self.case.density * self.fv.face_volume_flux(self.U)
         self.Fb = self._boundary_flux_fixed(ub)
         self._gp = self._gp_eff = self._gU = self._gT = None
+        if self.case.unsteady:
+            self._old, self._face_flux_history = {}, []
+            self._previous_dt = None
+            self._limit_step_dt()
+            self._store_old()
         if self._bridge is not None:
             self._bridge.mark_dirty()
         self._capture = None  # the fields changed: the last iteration's systems no longer describe them
@@ -303,7 +311,7 @@ class SimpleSolver:
     def _sample_momentum_forcing(self) -> None:
         if self._momentum_forcing is None or self._forcing_step == self.time_step:
             return
-        time = self.time + self.case.dt if self.case.unsteady else 0.0
+        time = self.time + self._step_dt if self.case.unsteady else 0.0
         centres = self.cell_centres().view()
         centres.flags.writeable = False
         force = np.asarray(self._momentum_forcing(centres, time), dtype=np.float64)
@@ -564,21 +572,22 @@ class SimpleSolver:
         """(c0, c1, c2) of d(rho phi)/dt ~ rho V/dt (c0 phi - c1 phi^n - c2 phi^(n-1)), or None if steady."""
         if not self.case.unsteady:
             return None
-        if self.case.time_scheme == "bdf2" and self.time_step >= 1:
-            return 1.5, 2.0, -0.5
+        if self.case.time_scheme == "bdf2" and self._previous_dt is not None:
+            ratio = self._step_dt / self._previous_dt
+            return (1 + 2 * ratio) / (1 + ratio), 1 + ratio, -ratio**2 / (1 + ratio)
         return 1.0, 1.0, 0.0
 
     def _time_snapshot(self, names):
         """(time coefficients, {name: (old, older)}): what _time_terms reads, captured for a lane."""
         tc = self._time_coeffs()
-        return tc, ({n: self._old[n] for n in names if n in self._old} if tc is not None else {})
+        return tc, self._step_dt, ({n: self._old[n] for n in names if n in self._old} if tc is not None else {})
 
     def _time_terms(self, name, phi, diag, rhs, snap=None):
-        tc, olds = snap if snap is not None else (self._time_coeffs(), self._old)
+        tc, dt, olds = snap if snap is not None else (self._time_coeffs(), self._step_dt, self._old)
         if tc is None or name is None:
             return diag, rhs
         c0, c1, c2 = tc
-        rv = self.case.density * self.fv.vol / self.case.dt
+        rv = self.case.density * self.fv.vol / dt
         old, older = olds.get(name, (phi, phi))
         return diag + c0 * rv, rhs + rv * (c1 * old + (c2 * older if c2 else 0.0))
 
@@ -596,14 +605,25 @@ class SimpleSolver:
             prev = self._old.get(name, (v, v))[0]
             self._old[name] = (v, prev)
         # Choi's historical face velocities are fixed across the inner iterations.
-        volume_flux = self.xp.sum(self.fv.face_interp_vec(self.U) * self.fv.S, axis=1)
+        volume_flux = self.fv.face_volume_flux(self.U)
         fluxes = (self.F.copy(), volume_flux)
         previous = self._face_flux_history[0] if self._face_flux_history else fluxes
         self._face_flux_history = [fluxes, previous]
 
+    def _limit_step_dt(self):
+        c = self.case
+        if c.adaptive_cfl is not None and self.time < c.t_end:
+            xp, fv = self.xp, self.fv
+            F, Fb = self._conv()
+            rate = fv.scatter(xp.abs(F), xp.abs(F), xp.abs(Fb)) / (2 * c.density * fv.vol)
+            limit = c.adaptive_cfl / max(float(xp.max(rate)), 1e-30)
+            self._step_dt = min(c.dt, 1.5 * (self._previous_dt or c.dt), limit, c.t_end - self.time)
+
     def _advance_time(self):
         self._sync_lanes()
-        self.time += self.case.dt
+        self.time += self._step_dt
+        self._previous_dt = self._step_dt
+        self._limit_step_dt()
         self.time_step += 1
         self.inner = 0
         self._store_old()
@@ -698,7 +718,7 @@ class SimpleSolver:
 
     @property
     def dt(self):
-        return self.case.dt if self.case.unsteady else None
+        return self._step_dt if self.case.unsteady else None
 
     # ---------------- species ----------------
     def _build_species_boundaries(self):
@@ -877,10 +897,15 @@ class SimpleSolver:
         diag, aPN, aNP, Db = self._coefficients(
             gm, self.m_dirvel, conv, skew_symmetric=skew, upwind_diffusion=upwind_diffusion
         )
+        # Tangential diffusion at fixed-velocity faces completes the boundary traction.
+        offset = fv.triangle_boundary_offset
+        if offset is not None:
+            for k in range(dim):
+                src[:, k] += fv.Cb_d @ (Db * xp.sum(gU[k][fv.Pb] * offset, axis=1))
         rhs_all = [self._rhs(gm, U[:, k], gU[k], ub[:, k], Db, src[:, k], conv=conv) for k in range(dim)]
         tcoef = self._time_coeffs()
         if tcoef is not None:
-            rv = rho * fv.vol / c.dt
+            rv = rho * fv.vol / self._step_dt
             diag = diag + tcoef[0] * rv
             for k in range(dim):
                 old, older = self._old[f"U{k}"]
@@ -925,13 +950,13 @@ class SimpleSolver:
         # the orthogonal part alpha*d of the area vector. (Projecting the
         # interpolated gradient on S instead leaves a spurious grad(p).T mass flux
         # on non-orthogonal faces, which MMS shows as a non-converging pressure.)
-        Fst = rho * (xp.sum(fv.face_interp_vec(Ustar) * fv.S, axis=1)
+        Fst = rho * (fv.face_volume_flux(Ustar)
                      - rc_face * fv.alpha * (p[N] - p[P] - xp.sum(gpf * fv.d, axis=1)))
         if consistent_rc:
-            Fst += (1 - au) * (self.F - rho * xp.sum(fv.face_interp_vec(U) * fv.S, axis=1))
+            Fst += (1 - au) * (self.F - rho * fv.face_volume_flux(U))
         if tcoef is not None:
             # Choi's correction: keeps the converged face flux independent of the time step
-            r = rho * rc_face / c.dt
+            r = rho * rc_face / self._step_dt
             mass_n, volume_n = self._face_flux_history[0]
             corr = tcoef[1] * (mass_n - rho * volume_n)
             if tcoef[2]:
@@ -1482,7 +1507,7 @@ class SimpleSolver:
                 st["grad_U"] = h(self.xp.stack(self._gU))
         if self.fv.perm is not None:
             st["cell_permutation"] = self.fv.perm
-        st["time"], st["time_step"] = self.time, self.time_step
+        st["time"], st["time_step"], st["step_dt"] = self.time, self.time_step, self._step_dt
         st["res_continuity_norm"] = self._res_max5.get("continuity", 0.0)
         if self.rad is not None:
             st["G"] = h(self.rad.G)
@@ -1531,6 +1556,8 @@ class SimpleSolver:
             self._res_max5["continuity"] = float(st["res_continuity_norm"])
         self.time = float(st.get("time", 0.0))
         self.time_step = int(st.get("time_step", 0))
+        self._step_dt = float(st.get("step_dt", self.case.dt))
+        self._previous_dt = None
         if self.case.unsteady:
             self._old, self._face_flux_history = {}, []
             self._store_old()

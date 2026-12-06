@@ -29,7 +29,7 @@ from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
-from ..mesh.refine import refine_2d
+from ..mesh.refine import refine_2d, refine_hex
 
 FS_TWO, FS_THREE = 3.0, 1.25
 P_MIN = 0.5
@@ -56,13 +56,16 @@ def compute_gci_certificate(
 ) -> GCIReport:
     """
     Computes Roache's Grid Convergence Index (GCI) and Richardson extrapolation
-    for three systematically refined grids (h1 < h2 < h3) using fixed-point
-    iteration for non-constant refinement ratios.
+    for three systematically refined grids (h1 < h2 < h3) with unequal refinement ratios.
     """
+    if not all(math.isfinite(v) for v in (f1, f2, f3, r21, r32, formal_order, Fs)):
+        raise ValueError("GCI inputs must be finite")
+    if min(r21, r32) <= 1 or min(formal_order, Fs) <= 0:
+        raise ValueError("GCI requires refinement ratios above one and positive order and safety factor")
     eps32 = f3 - f2
     eps21 = f2 - f1
 
-    if abs(eps21) < 1e-15:
+    if eps21 == 0 and eps32 == 0:
         return GCIReport(
             observed_order=formal_order,
             extrapolated_value=f1,
@@ -72,38 +75,43 @@ def compute_gci_certificate(
             convergence_regime="EXACT_CONVERGED",
         )
 
+    if eps21 == 0 or eps32 == 0:
+        return GCIReport(math.nan, math.nan, math.nan, math.nan, math.nan, "INDETERMINATE")
+
     ratio = eps32 / eps21
     s = 1.0 if ratio > 0.0 else -1.0
 
-    # Fixed-point iteration for observed order p
-    p = formal_order
-    ln_r21 = np.log(r21)
-    abs_ratio = abs(ratio)
+    # Solve the signed Richardson difference ratio in log space. A positive
+    # order must explain both observed differences at their own refinement ratios.
+    from scipy.optimize import brentq
 
-    for _ in range(100):
-        q_p = np.log((r21**p - s) / (r32**p - s))
-        p_new = abs(np.log(abs_ratio) + q_p) / ln_r21
-        if abs(p_new - p) < 1e-10:
-            p = p_new
-            break
-        p = 0.5 * (p + p_new)
+    def log_ratio(order):
+        a, b = order * math.log(r21), order * math.log(r32)
+        if s > 0:
+            return b + math.log(-math.expm1(-b)) - math.log(-math.expm1(-a))
+        return b + math.log1p(math.exp(-b)) - math.log1p(math.exp(-a))
 
-    f_ext_21 = (r21**p * f1 - f2) / (r21**p - 1.0)
-    ea_21 = abs((f1 - f2) / max(abs(f1), 1e-15))
-    ea_32 = abs((f2 - f3) / max(abs(f2), 1e-15))
-
-    gci_21 = (Fs * ea_21) / (r21**p - 1.0)
-    gci_32 = (Fs * ea_32) / (r32**p - 1.0)
-
-    # Asymptotic range check: |eps32| / (r21^p * |eps21|) should approach 1.0
-    asymptotic_ratio = abs(eps32) / max((r21**p) * abs(eps21), 1e-15)
+    target = math.log(abs(ratio))
+    if not log_ratio(1e-12) < target < log_ratio(128.0):
+        return GCIReport(math.nan, math.nan, math.nan, math.nan, math.nan, "INDETERMINATE")
+    p = brentq(lambda order: log_ratio(order) - target, 1e-12, 128.0)
+    d21, d32 = math.expm1(p * math.log(r21)), math.expm1(p * math.log(r32))
+    f_ext_21 = f1 - eps21 / d21
+    # Three levels determine p exactly, so Roache's GCI_32 / (r21^p GCI_21) check is satisfied
+    # identically by construction and carries no information. The only independent evidence of
+    # the asymptotic range is the observed order relative to the formal order of the scheme.
+    asymptotic_ratio = p / formal_order
 
     if s < 0:
         regime = "OSCILLATORY"
-    elif 0.85 <= asymptotic_ratio <= 1.15 and p >= 0.5 * formal_order:
+    elif P_MIN * formal_order <= p <= formal_order + 0.5:
         regime = "ASYMPTOTIC_MONOTONIC"
     else:
         regime = "PRE_ASYMPTOTIC"
+    # Roache: Fs = 1.25 only inside the asymptotic range, Fs = 3 otherwise.
+    fs = Fs if regime == "ASYMPTOTIC_MONOTONIC" else max(Fs, FS_TWO)
+    gci_21 = fs * abs(eps21 / f1) / d21 if f1 else math.inf
+    gci_32 = fs * abs(eps32 / f2) / d32 if f2 else math.inf
 
     return GCIReport(
         observed_order=float(p),
@@ -198,8 +206,7 @@ def certify(solver, levels: int = 2, make_solver: Optional[Callable] = None, run
     """
     if levels not in (2, 3):
         raise ValueError("levels must be 2 or 3")
-    if solver.dim != 2:
-        raise NotImplementedError("the mesh certificate needs uniform refinement, implemented for 2-D meshes")
+    refine = refine_hex if solver.dim == 3 else refine_2d
     if solver.case.unsteady:
         raise NotImplementedError("the mesh certificate is for steady runs")
     log = log or (lambda msg: None)
@@ -218,10 +225,11 @@ def certify(solver, levels: int = 2, make_solver: Optional[Callable] = None, run
     parent = None
     for lvl in range(1, levels):
         cur = chain[-1]
-        if cur.nc * 4 > max_cells and lvl > 0:
+        next_count = 8 * cur.nc if solver.dim == 3 else cur.mesh.n_faces + np.count_nonzero(cur.mesh.neighbour >= 0)
+        if next_count > max_cells:
             log(f"certificate: level {lvl} would exceed {max_cells:,} cells, stopping at {len(chain)} levels")
             break
-        mesh_f, parent = refine_2d(cur.mesh)
+        mesh_f, parent = refine(cur.mesh)
         case_f = copy.deepcopy(cur.case)
         case_f.periodic = []  # already applied to (and absent from) a refinable mesh
         case_f.max_iter = max(int(cur.case.max_iter), 2 * int(cur.iteration) + 500)
@@ -236,7 +244,7 @@ def certify(solver, levels: int = 2, make_solver: Optional[Callable] = None, run
     if len(chain) < 2:
         raise RuntimeError("the mesh certificate needs at least one refined level")
     fine, coarse = chain[-1], chain[-2]
-    r = math.sqrt(cells[-1] / cells[-2])
+    r = (cells[-1] / cells[-2]) ** (1.0 / solver.dim)
     p_formal = 2.0 if solver.case.scheme in ("second-order", "venkatakrishnan") else 1.0
     Uf = fine.fv.to_original(h(fine.U).astype(np.float64))
     Uc = coarse.fv.to_original(h(coarse.U).astype(np.float64))

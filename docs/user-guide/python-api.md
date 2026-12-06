@@ -174,3 +174,29 @@ print(r.orders)                  # observed order per quantity
 g = gci(phi_fine, phi_medium, phi_coarse, h_fine, h_medium, h_coarse)
 print(g.observed_order, g.extrapolated, g.gci_fine)
 ```
+
+## Adaptive meshes, transient cases and conservation
+
+`flowtrace.mesh.refine.adapt_velocity_mesh(mesh, velocity, relative_jump)` takes
+cell velocities in input-mesh order. It marks cells on either side of a velocity
+jump above the supplied fraction of peak speed and splits marked 2-D polygons
+about their centroids. For an externally computed indicator, pass its boolean mask
+to `refine_marked_2d(mesh, marked)`. Both functions return the conforming mesh
+and a child-to-parent index for transferring intensive cell averages.
+
+`UnstructuredCase(unsteady=True, dt=0.02, adaptive_cfl=0.5)` caps the physical
+step at 0.02 seconds, limits it by face throughput and caps step growth at 1.5.
+BDF2 uses the ratio of successive steps. The periodic three-dimensional
+`periodic_beltrami` preset compares all three velocity components with analytic
+viscous decay.
+
+For transient three-dimensional compressible LES, set `turbulence="smagorinsky"`
+in `CompressibleCase`. The closure uses a cell-volume filter width, Smagorinsky
+coefficient 0.17 and turbulent Prandtl number 0.9. Near-wall resolution and
+grid convergence require case-specific checks. Call
+`solver.conservation_certificate()` to compare the summed semi-discrete mass
+and total-energy residuals with the boundary fluxes at the current state.
+
+Install the `mpi` extra and run `mpiexec -n 2 flowtrace batch mesh.msh --mpi
+--set viscosity=0.01,0.02` on one command line to distribute independent CPU
+cases across MPI ranks. Paths must be accessible on all ranks.

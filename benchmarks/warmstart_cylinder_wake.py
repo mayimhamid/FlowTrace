@@ -47,7 +47,7 @@ def run(ip_path):
         case = W._structured_case(spec)
         mesh = W._target_mesh(case, spec)
         n_per_d = 2 * ob.r * case.nx * scale / case.lx
-        s = SimpleSolver(mesh, W._ucase(case, 20000, 1e-7), backend=get_backend("numpy"))
+        s = SimpleSolver(mesh, W._ucase(case, 20000, 1e-4), backend=get_backend("numpy"))
         xc = s.cell_centres()
         band = 0.6 * case.ly / (case.ny * scale)
         ip = interpolate_ip_file(ip_path, xc)

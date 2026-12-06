@@ -220,3 +220,20 @@ def run_batch(jobs: List[BatchJob], cpu_workers: Optional[int] = None, use_gpu: 
     wall = time.perf_counter() - t0
     log(f"Batch finished in {wall:.1f} s")
     return {"plan": plan, "results": [results[j.name] for j in jobs], "wall_seconds": wall}
+
+
+def run_mpi_batch(jobs, comm=None):
+    """Distribute independent CPU cases over MPI ranks. Only rank zero returns the ordered report."""
+    if comm is None:
+        from mpi4py import MPI
+        comm = MPI.COMM_WORLD
+    if len({job.name for job in jobs}) != len(jobs):
+        raise ValueError("job names must be unique")
+    start = time.perf_counter()
+    rank, size = comm.Get_rank(), comm.Get_size()
+    local = [(i, _run_one(asdict(jobs[i]), "numpy")) for i in range(rank, len(jobs), size)]
+    groups = comm.gather(local, root=0)
+    if rank == 0:
+        rows = sorted(row for group in groups for row in group)
+        return {"plan": {"mpi_ranks": size}, "results": [r for _, r in rows], "wall_seconds": time.perf_counter()-start}
+    return None

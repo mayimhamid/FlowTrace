@@ -201,7 +201,7 @@ def run_proxy_case(name: str, out_dir: str, backend: str = "auto", tol: float = 
     t2 = time.perf_counter()
     warm_solver = 0.0
     n_norm, d = None, float("inf")
-    while warm.iteration < max_iter:
+    while not warm.finished:
         ts = time.perf_counter()
         warm.step()
         warm_solver += time.perf_counter() - ts

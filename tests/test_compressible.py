@@ -216,3 +216,18 @@ def test_sst_flat_plate_turbulent_skin_friction():
     re = rho * U * x[i] / mu
     assert cf > 4.0 * 0.664 / np.sqrt(re)  # laminar Blasius value
     assert 0.7 < cf / (0.0592 * re ** -0.2) < 1.3  # turbulent power law
+
+
+def test_smagorinsky_residual_and_mass_energy_budget_on_3d_shear():
+    from flowtrace.mesh.unstructured import extrude_to_3d, make_periodic
+    mesh = extrude_to_3d(cartesian_mesh_2d(6, 4), 3, 1.0)
+    mesh = make_periodic(make_periodic(mesh, "left", "right"), "bottom", "top")
+    case = CompressibleCase(backend="numpy", turbulence="smagorinsky", time="transient", dt=1e-6, t_end=1e-6)
+    solver = CompressibleSolver(mesh, case)
+    x = solver.cell_centres()[:, 0]
+    velocity = np.zeros((mesh.n_cells, 3))
+    velocity[:, 1] = np.sin(2*np.pi*x)
+    solver.initialize(1.2, velocity, 101325.0)
+    assert np.max(solver._smagorinsky(solver.prim(solver.Q))) > 0
+    solver.step()
+    assert all(v["passed"] for v in solver.conservation_certificate().values())

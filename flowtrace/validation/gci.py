@@ -22,7 +22,8 @@ class GCIResult:
     extrap_rel_error: float  # e_ext^21 = |(phi_ext - phi1) / phi_ext|
     gci_fine: float  # relative, e.g. 0.004 = 0.4 %
     gci_medium: float
-    asymptotic_ratio: float  # ~1 in the asymptotic range
+    asymptotic_ratio: float  # 1 by construction for monotone convergence; departs from 1 when the
+    # differences grow under refinement (|e32| < |e21|), where the observed order is meaningless
     oscillatory: bool
 
     def to_dict(self) -> dict:

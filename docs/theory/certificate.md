@@ -27,7 +27,8 @@ In the dashboard: *Fluent mesh › Mesh certificate*. From Python:
 2. The mesh is refined uniformly (`flowtrace.mesh.refine.refine_2d`): every edge is split at
    its midpoint and every cell with *k* corners becomes *k* quadrilaterals. The refined mesh
    covers exactly the same polygonal domain with the same zones, so two levels differ by
-   discretisation error only.
+   discretisation error only. In three dimensions, each hexahedron splits into eight children
+   using shared face centres and edge midpoints.
 3. The refined case starts from the coarse solution and is iterated to the same tolerance.
    With `--certify 3` this is done twice (4× and 16× the cells of a quad mesh).
 4. Each reported quantity gets a band from the change between levels (Roache's Grid
@@ -42,7 +43,7 @@ In the dashboard: *Fluent mesh › Mesh certificate*. From Python:
    | 3 | changes sign | – | 3 × largest change | `oscillating` |
    | 3 | changes grow | – | 3 × largest change | `not converging` |
 
-   The band is `Fs |f_fine − f_coarse| / (rᵖ − 1)` with `r = sqrt(N_fine / N_coarse)`.
+   The band is `Fs |f_fine − f_coarse| / (rᵖ − 1)` with `r = (N_fine / N_coarse)^(1/dimension)`.
 5. The difference between the coarse velocity field and the restricted fine one is kept per
    cell as the field `mesh-error-estimate` (fraction of the largest speed): a map of where the
    mesh is too coarse.
@@ -65,6 +66,6 @@ solution.
 * **Wall functions.** Refining lowers y⁺. When the finest level's y⁺ falls below the log layer
   the certificate says so: the band then includes the wall model's sensitivity to the
   first-cell height.
-* 2-D steady cases without periodic or solid zones. Other runs are skipped with the reason in
+* Steady polygonal 2-D and hexahedral 3-D cases without periodic or solid zones. Other runs are skipped with the reason in
   the log. Refinement keeps the polygonal boundary of the input mesh; it does not re-project
   new nodes onto a curved CAD surface.

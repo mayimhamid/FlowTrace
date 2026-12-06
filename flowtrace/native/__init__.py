@@ -33,7 +33,7 @@ SOURCE = os.path.join(HERE, "fvm_kernels.cpp")
 HEADER = os.path.join(HERE, "fvm_kernels.h")
 CUDA_SOURCE = os.path.join(HERE, "fvm_kernels.cu")
 CACHE = os.path.join(os.path.expanduser("~"), ".flowtrace", "native")
-ABI = 2
+ABI = 3
 
 _lib = None
 _failure: Optional[str] = None
@@ -100,6 +100,7 @@ def _bind(lib):
     sig = {
         "ft_abi_version": ([], I), "ft_max_threads": ([], I), "ft_set_threads": ([I], None),
         "ft_csr_spmm": ([I64, I64, P, P, P, P, P], None),
+        "ft_face_volume_flux": ([I64, I64] + [P] * 6, None),
         "ft_face_interp": ([I64, I64, P, P, P, P, P], None),
         "ft_ls_gradient": ([I64, I64] + [P] * 14, None),
         "ft_gg_gradient": ([I64, I64] + [P] * 16, None),

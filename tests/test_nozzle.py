@@ -110,5 +110,6 @@ def test_fluent_case_settings_choose_the_compressible_solver_with_the_case_value
     assert spec["boundaries"]["inlet"] == {"kind": "pressure-inlet", "p0": pytest.approx(501325.0), "T0": 3000.0,
                                            "p": pytest.approx(461325.0)}
     assert spec["boundaries"]["outlet"]["p"] == pytest.approx(5000.0) and spec["boundaries"]["axis"]["kind"] == "symmetry"
-    constant = parse_settings(RAMPANT.replace("(ideal-gas . #f) (constant . 1.225)", "(constant . 1.225) (ideal-gas . #f)"), THREADS)
+    constant = parse_settings(RAMPANT.replace("(ideal-gas . #f) (constant . 1.225)", "(constant . 1.225) (ideal-gas . #f)"),
+                              THREADS)
     assert choose_solver(mesh, constant)[0] == "incompressible"

@@ -193,11 +193,10 @@ def assemble_and_relax_scalar_system(
 
 def spalding_utau(xp, ut, y, nu) -> np.ndarray:
     """Friction velocity from Spalding's law for wall-parallel speed ``ut`` at distance ``y``."""
-    ut_h = np.asarray(ut if xp is np else xp.asnumpy(ut), dtype=float)
-    y_h = np.asarray(y if xp is np else xp.asnumpy(y), dtype=float)
-    up = spalding_uplus(ut_h * y_h / nu)
-    utau = np.where(up > 0, ut_h / np.maximum(up, 1e-300), 0.0)
-    return utau if xp is np else xp.asarray(utau)
+    speed = xp.asarray(ut, dtype=float)
+    up = spalding_uplus(speed * xp.asarray(y, dtype=float) / nu, xp=xp)
+    return xp.where(up > 0, speed / xp.maximum(up, 1e-300), 0.0)
+
 
 
 def strain_invariants(xp, gU, dim):

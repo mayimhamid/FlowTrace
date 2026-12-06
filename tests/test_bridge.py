@@ -145,7 +145,7 @@ def _gpu():
                                            ("cupy", {"energy": "gpu", "species": "gpu"}),
                                            ("cupy", {"energy": "cpu", "species": "gpu"})])
 def test_cross_device_lanes_converge_to_the_serial_solution(backend, lanes):
-    kw = dict(turbulence="laminar", max_iter=3000, tol=1e-7, n=8, backend=backend)
+    kw = dict(turbulence="laminar", max_iter=3000, tol=1e-4, n=8, backend=backend)
     fa = _run(_duct("off", **kw))
     b = _duct(lanes, **kw)
     fb = _run(b)

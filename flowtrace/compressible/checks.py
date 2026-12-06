@@ -85,5 +85,6 @@ def format_comparison(cmp: Dict[str, dict]) -> List[str]:
     lines = ["difference from the Fluent data file, as a fraction of each Fluent field's range"]
     for k, v in cmp.items():
         lines.append(f"{k}: mean {100 * v['mean']:.2f} %, largest {100 * v['max']:.1f} %  "
-                     f"(Fluent {v['fluent'][0]:.4g} to {v['fluent'][1]:.4g}, FlowTrace {v['flowtrace'][0]:.4g} to {v['flowtrace'][1]:.4g})")
+                     f"(Fluent {v['fluent'][0]:.4g} to {v['fluent'][1]:.4g}, "
+                     f"FlowTrace {v['flowtrace'][0]:.4g} to {v['flowtrace'][1]:.4g})")
     return lines

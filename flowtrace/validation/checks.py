@@ -140,6 +140,14 @@ def validate_unstructured(solver, info=None) -> dict:
         bal = (rep["hot"]["heat_flow_rad"] + rep["cold"]["heat_flow_rad"]) / rep["hot"]["heat_flow_rad"]
         checks.append({"name": "Radiative energy balance (hot + cold)", "value": bal, "reference": 0.0,
                        "unit": "relative", "pass": abs(bal) < 1e-4})
+    elif kind == "beltrami":
+        from ..unstructured.presets import beltrami_velocity
+        expected = beltrami_velocity(solver.cell_centres()) * np.exp(-info["nu"] * solver.time)
+        fields = solver.fields()
+        actual = np.column_stack([fields[k] for k in ("x-velocity", "y-velocity", "z-velocity")])
+        error = float(np.linalg.norm(actual-expected) / np.linalg.norm(expected))
+        checks.append({"name": "3-D Beltrami decay", "value": error, "reference": 0.0,
+                       "unit": "relative L2 velocity", "pass": error < 0.02})
     elif kind == "taylor_green":
         xc = solver.cell_centres()
         ue = np.sin(xc[:, 0]) * np.cos(xc[:, 1]) * np.exp(-2 * info["nu"] * solver.time)

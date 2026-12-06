@@ -159,6 +159,8 @@ class CompressibleSolver:
         self.dtype = np.dtype(np.float32 if case.precision == "fp32" else np.float64)
         self.fv = fv = FVMesh(mesh, self.be, self.dtype, cell_order=case.cell_order)
         self.dim = dim = mesh.dim
+        if case.turbulence == "smagorinsky" and dim != 3:
+            raise ValueError("Smagorinsky LES requires a three-dimensional mesh")
         if case.axisymmetric and dim != 2:
             raise ValueError("axisymmetric cases need a 2-D mesh (x = axis, y = radius)")
         self.nc, self.nvar = mesh.n_cells, dim + 2
@@ -486,7 +488,7 @@ class CompressibleSolver:
             _scatter_min(xp, phi, cells, xp.clip(ph, 0.0, 1.0))
         return phi
 
-    def residual(self, Q):
+    def residual(self, Q, *, audit=None):
         """Net outflow R(Q) per cell and equation (residual = rate of change x V with a minus sign)."""
         xp, fv = self.xp, self.fv
         W = self.prim(Q)
@@ -567,7 +569,22 @@ class CompressibleSolver:
                 div = grad[:, 1, 0] + grad[:, 2, 1] + W[:, 2] / r
                 src = src - 2.0 * mu * (W[:, 2] / r - div / 3.0)
             R[:, 2] = R[:, 2] - src * self.vol_planar
+        if audit is not None:
+            for name, col in (("mass", 0), ("energy", -1)):
+                boundary = xp.sum(Fb[:, col], dtype=xp.float64)
+                defect = xp.sum(R[:, col], dtype=xp.float64) - boundary
+                scale = xp.sum(xp.abs(Fb[:, col]), dtype=xp.float64) + 2 * xp.sum(xp.abs(F[:, col]), dtype=xp.float64)
+                tol = 64 * np.finfo(R.dtype).eps * float(scale)
+                value = float(defect)
+                audit[name] = {"boundary_outflow": float(boundary), "assembly_defect": value,
+                               "tolerance": tol, "passed": bool(np.isfinite(value) and abs(value) <= tol)}
         return R, W
+
+    def conservation_certificate(self):
+        """Audit the semi-discrete mass and total-energy equations at the current state."""
+        report = {}
+        self.residual(self.Q, audit=report)
+        return report
 
     def _add_pressure_flux(self, flux, pressure, left, right, normal, area):
         traction = (pressure * area)[:, None] * normal
@@ -595,6 +612,8 @@ class CompressibleSolver:
         T_f = 0.5 * (T[P] + T[N])
         r_f = fv.xf[:, 1] if self.case.axisymmetric else None
         mut = self.turb.mut if self.turb is not None else None
+        if self.case.turbulence == "smagorinsky":
+            mut = self._smagorinsky(W, gu)
         mut_f = None if mut is None else 0.5 * (mut[P] + mut[N])
         Fv = self._tau_flux(gu_f, gT_f, u_f, T_f, self.n_i, r_f, mut_f)
         # boundary faces: one-sided gradients towards the face value
@@ -614,12 +633,20 @@ class CompressibleSolver:
         Fvb = xp.where(noflux[:, None], 0.0 * Fvb, Fvb)  # zero viscous stress on symmetry, far field, outlets
         return Fv, Fvb
 
+    def _smagorinsky(self, W, gu=None):
+        if gu is None:
+            interior = W[self.fv.Pb]
+            gu = self._gradients(W, 0.5 * (interior + self._ghost(interior)))[:, 1:-1, :]
+        strain = 0.5 * (gu + gu.swapaxes(1, 2))
+        return W[:, 0] * (0.17 * self.fv.vol ** (1/3)) ** 2 * self.xp.sqrt(2 * (strain**2).sum(axis=(1, 2)))
+
     def _tau_flux(self, gu, gT, u, T, n, r=None, mut=None):
         xp, d = self.xp, self.dim
         mu = self._viscosity(T)
         k = mu * self.case.gas.cp / self.case.gas.prandtl
         if mut is not None:
-            k = k + mut * self.case.gas.cp / self.turb.prandtl_t
+            pr_t = self.turb.prandtl_t if self.turb is not None else 0.9
+            k = k + mut * self.case.gas.cp / pr_t
             mu = mu + mut
         div = xp.einsum("fii->f", gu)
         if r is not None:  # axisymmetric: + v / r
@@ -663,6 +690,8 @@ class CompressibleSolver:
         if self.case.viscous:
             T = W[:, -1] / (W[:, 0] * self.R)
             mu = self._viscosity(T) + (self.turb.mut if self.turb is not None else 0.0)
+            if self.case.turbulence == "smagorinsky":
+                mu = mu + self._smagorinsky(W)
             nu = mu / W[:, 0] * max(4.0 / 3.0, g / self.case.gas.prandtl)
             lam = lam + 2.0 * xp.maximum(nu[P], nu[N]) * self.A_i / self.d_len
             lamb = lamb + 2.0 * nu[Pb] * self.A_b / self.db_len
@@ -930,7 +959,7 @@ class CompressibleSolver:
     def describe(self) -> dict:
         c = self.case
         return {"solver": "density-based " + ("Navier-Stokes" if c.viscous else "Euler")
-                + (" + k-omega SST" if self.turb is not None else "")
+                + (" + Smagorinsky LES" if c.turbulence == "smagorinsky" else " + k-omega SST" if self.turb is not None else "")
                 + (" axisymmetric" if c.axisymmetric else ""), "flux": "HLLC",
                 "flux_kernel": self.flux_kernel, "order": c.order, "limiter": c.limiter, "time": c.time, "backend": self.be.name,
                 "device": self.be.device, "precision": str(self.dtype), "cells": self.nc, "dim": self.dim,

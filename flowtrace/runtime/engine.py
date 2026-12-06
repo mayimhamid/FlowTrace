@@ -304,8 +304,10 @@ class Job:
         t_start = time.perf_counter()
         steps0 = solver.step_count
         cells = getattr(solver, "nc", None) or (solver.nx * solver.ny)
-        while not solver.finished and not self._stop.is_set():
-            solver.step()
+        while not self._stop.is_set():
+            # A short case may already have converged during backend timing.
+            if not solver.finished:
+                solver.step()
             k = solver.step_count
             if k % mon == 0 or solver.finished:
                 r = solver.residuals()
@@ -346,6 +348,8 @@ class Job:
             if writer and now - last_ckpt >= ckpt_every:
                 writer.submit(f"step{k:08d}", solver.state_dict(), {"case": _jsonable(c.to_dict()), "label": label})
                 last_ckpt = now
+            if solver.finished:
+                break
         if writer:
             writer.submit(f"step{solver.step_count:08d}", solver.state_dict(),
                           {"case": _jsonable(c.to_dict()), "label": label})
@@ -429,8 +433,8 @@ class Job:
         why = None
         if not isinstance(solver, SimpleSolver):
             why = "conjugate (fluid + solid) cases are not refined yet"
-        elif solver.dim != 2:
-            why = "uniform refinement is implemented for 2-D meshes"
+        elif solver.dim == 3 and np.any(np.diff(solver.mesh.face_ptr) != 4):
+            why = "3-D mesh certificates require hexahedral cells"
         elif solver.case.unsteady:
             why = "it applies to steady runs"
         elif solver.mesh.periodic:
@@ -567,7 +571,8 @@ class Job:
         solver = CompressibleSolver(mesh, case)
         self.solver = solver
         desc = solver.describe()
-        model = "Euler" if not case.viscous else ("RANS k-omega SST" if case.turbulence != "laminar" else "laminar Navier-Stokes")
+        models = {"smagorinsky": "Smagorinsky LES", "k-omega-sst": "RANS k-omega SST", "laminar": "laminar Navier-Stokes"}
+        model = models[case.turbulence] if case.viscous else "Euler"
         dev = solver.be.device.upper()
         plan = {"backend": solver.be.name, "device": solver.be.device, "precision": str(solver.dtype), "memory": {},
                 "pressure": "-", "diffusion": "explicit", "measured_ms_per_step": {}, "fmg": [],
@@ -586,6 +591,7 @@ class Job:
         t_solve = time.perf_counter()
         self._loop(solver, label="density-based")
         res = {"iterations": solver.iteration, "converged": bool(solver.converged), "describe": desc,
+               "conservation_certificate": solver.conservation_certificate(),
                "timers": dict(solver.timers), "mass_balance": solver.mass_balance()}
         res["validation"] = {"checks": physical_checks(solver)}
         for ch in res["validation"]["checks"]:
@@ -690,6 +696,9 @@ class Job:
         if info:
             from ..unstructured.presets import apply_initial_condition
 
+            if info.get("init") and solver.iteration:
+                from ..unstructured.conjugate import make_solver
+                solver = make_solver(mesh, ucase, backend=be)
             apply_initial_condition(solver, info)
         self.solver = solver
         desc = solver.describe()

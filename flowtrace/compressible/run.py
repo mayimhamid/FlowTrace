@@ -39,7 +39,7 @@ def solve(mesh, case: CompressibleCase, out_dir: str = "", name: str = "compress
     res = {"cells": mesh.n_cells, "device": solver.be.device, "iterations": solver.iteration,
            "converged": bool(solver.converged), "solve_seconds": time.perf_counter() - t0,
            "residuals": solver.residuals()["scaled"], "mass_balance": solver.mass_balance(),
-           "describe": solver.describe()}
+           "describe": solver.describe(), "conservation_certificate": solver.conservation_certificate()}
     if out_dir:
         from ..fluent.export import write_interpolation_file
 

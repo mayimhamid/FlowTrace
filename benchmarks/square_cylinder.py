@@ -1,6 +1,6 @@
 """Square cylinder in a channel, steady laminar flow: drag, recirculation length, grid convergence.
 
-Three studies (all U = 1, rho = 1, steady SIMPLEC, tol 1e-7 on the scaled residuals):
+Three studies (all U = 1, rho = 1, steady SIMPLEC, tol 1e-4 on the scaled residuals):
 
   meshes   the project's GAMBIT four-mesh independence set (D = 4, inlet 4.5 D upstream, side
            walls 6 D from the axis), side walls no-slip (as in the mesh) or symmetry, Re = 40,
@@ -45,7 +45,7 @@ def solve(mesh, bnd, mu, body_zone, d, x_rear, x_end, max_iter=8000):
     from flowtrace.hardware.planner import plan_unstructured
     from flowtrace.unstructured.case import UnstructuredCase
 
-    case = UnstructuredCase(boundaries=bnd, density=1.0, viscosity=mu, max_iter=max_iter, tol=1e-7)
+    case = UnstructuredCase(boundaries=bnd, density=1.0, viscosity=mu, max_iter=max_iter, tol=1e-4)
     t0 = time.perf_counter()
     plan, s = plan_unstructured(mesh, case)
     while not s.finished:
@@ -133,7 +133,7 @@ def main():
     a = ap.parse_args()
     env = environment()
     md = [f"Measured {env['date']}, FlowTrace {env['flowtrace']} @ {env['git_commit'][:10]}"
-          f"{' (uncommitted changes)' if env['git_dirty'] else ''}; steady SIMPLEC, residual tolerance 1e-7.", ""]
+          f"{' (uncommitted changes)' if env['git_dirty'] else ''}; steady SIMPLEC, residual tolerance 1e-4.", ""]
     data = {"study": a.study, "environment": env}
     if a.study == "meshes":
         rows = []

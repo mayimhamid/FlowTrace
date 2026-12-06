@@ -254,3 +254,13 @@ def test_radiation_pointer_source_adds_energy_without_host_roundtrip():
     assert solver.get_device_pointers() == pointers
     assert pointers["triangle_count"] == 2 * solver.fv.n_bf
     np.testing.assert_allclose(solver.fields()["temperature"], 300.1, rtol=0, atol=1e-8)
+
+
+def test_device_line_extraction_and_strided_single_precision_rhs():
+    from flowtrace.linalg.line_preconditioner import LineImplicitPreconditioner
+    cp = GPU.xp
+    pre = LineImplicitPreconditioner(4, [np.array([0, 1]), np.array([2])], "gpu")
+    pre.update(cp.array([0, 2, 4, 5, 6]), cp.array([0, 1, 0, 1, 2, 3]),
+               cp.array([2., -1., -1., 2., 3., 4.]), cp.array([2., 2., 3., 4.]))
+    rhs = cp.array([1., 0., 1., 0., 3., 0., 4., 0.], dtype=cp.float32)[::2]
+    np.testing.assert_allclose(cp.asnumpy(pre.apply(rhs)), 1.0)
