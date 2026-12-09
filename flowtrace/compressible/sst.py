@@ -3,9 +3,9 @@ r"""Menter k-omega SST (2003) for the density-based solver.
 Loosely coupled: after every mean-flow iteration, k and omega take one implicit step with
 the same local time step, first-order upwind convection from the mean-flow mass fluxes,
 central diffusion, and point-implicit destruction; the linear system is relaxed with Jacobi
-sweeps, so every operation is a face or cell loop (NumPy or CuPy). Low-Reynolds wall
-treatment (k = 0 at walls, omega = 60 nu / (beta1 y^2) in the wall cells), so the first cell
-should sit at y+ ~ 1, as in Fluent's density-based SST without wall functions.
+sweeps, so every operation is a face or cell loop (NumPy or CuPy). Automatic near-wall
+treatment (k = 0 at walls, blended omega = hypot(6 nu / (beta1 y^2), sqrt(k) / (beta*^(1/4) kappa y))
+in wall cells).
 
 In axisymmetric cases the strain rate includes the hoop component v / r and all fluxes use
 the radius-weighted face areas and volumes of the mean-flow solver.
@@ -35,17 +35,34 @@ class CompressibleSST:
         xp = self.xp = s.xp
         self.sweeps = sweeps
         fv = s.fv
-        self.y = xp.asarray(TurbulenceModel._wall_distance(types.SimpleNamespace(s=s)), dtype=s.dtype)
+        from .solver import SLIP, WALL
+
+        self.wall_b = s.bcode == WALL
+        wb = s.be.to_numpy(self.wall_b)
+        Pb_h = s.be.to_numpy(fv.Pb)
+        wcells = np.unique(Pb_h[wb])
+        self.wall_cell = xp.asarray(np.isin(np.arange(s.nc), wcells))
+        y_h = TurbulenceModel._wall_distance(types.SimpleNamespace(s=s)).copy()
+        if wb.any():
+            # Use the exact wall-normal distance |db . nb| for cells touching a wall
+            yb_w = fv.yb_h[wb]
+            y_w = np.full(s.nc, np.inf)
+            np.minimum.at(y_w, Pb_h[wb], yb_w)
+            y_h[wcells] = np.maximum(y_w[wcells], 1e-30)
+        self.y = xp.asarray(y_h, dtype=s.dtype)
         # inlet / far-field turbulence from intensity and viscosity ratio of each zone
         nb = fv.n_bf
         kin, win = np.zeros(nb), np.zeros(nb)
         W0 = s.be.to_numpy(s.prim(s.Q))
         rho0 = float(W0[0, 0])
-        mu0 = float(s._viscosity(np.array([W0[0, -1] / (W0[0, 0] * s.R)]))[0])
+        p0_init = float(W0[0, -1])
         for z in s.mesh.boundary_zones():
             m = fv.bzone == z.id
             spec = s.zone_specs[z.name]
             T = spec.T0 if spec.kind == "pressure-inlet" else spec.T
+            p_z = spec.p0 if spec.kind == "pressure-inlet" else (spec.p if spec.p is not None else p0_init)
+            rho_z = p_z / (s.R * T) if T > 0 else rho0
+            mu_z = float(s._viscosity(np.array([T]))[0])
             c = math.sqrt(s.gamma * s.R * T)
             if spec.velocity is not None:
                 U = float(np.linalg.norm(spec.velocity))
@@ -55,14 +72,8 @@ class CompressibleSST:
                 U = max(float(np.linalg.norm(W0[:, 1:1 + s.dim], axis=1).max()), 0.1 * c)
             k = 1.5 * (spec.turb_intensity * U) ** 2
             kin[m] = k
-            win[m] = rho0 * k / (mu0 * spec.turb_visc_ratio)
+            win[m] = rho_z * k / (mu_z * spec.turb_visc_ratio)
         self.k_in, self.w_in = xp.asarray(kin, dtype=s.dtype), xp.asarray(win, dtype=s.dtype)
-        from .solver import SLIP, WALL
-
-        self.wall_b = s.bcode == WALL
-        wb = s.be.to_numpy(self.wall_b)
-        wcells = np.unique(s.be.to_numpy(fv.Pb)[wb])
-        self.wall_cell = xp.asarray(np.isin(np.arange(s.nc), wcells))
         # initial field: the free-stream values of the first inflow zone
         inflow = ~wb & (s.be.to_numpy(s.bcode) != SLIP)
         k0 = float(kin[inflow & (kin > 0)].max()) if (kin[inflow] > 0).any() else 1e-10
@@ -70,7 +81,7 @@ class CompressibleSST:
         self.k = xp.full(s.nc, k0, dtype=s.dtype)
         self.w = xp.full(s.nc, w0, dtype=s.dtype)
         self.k_min, self.w_min = 1e-10 * k0 + 1e-14, 1e-6 * w0
-        self.mut = xp.zeros(s.nc, dtype=s.dtype)
+        self.mut = xp.asarray(W0[:, 0], dtype=s.dtype) * self.k / self.w
         self.F1 = xp.ones(s.nc, dtype=s.dtype)
 
     # ------------------------------------------------------------------
@@ -119,16 +130,21 @@ class CompressibleSST:
         F2 = xp.tanh(xp.maximum(2.0 * sk / (BSTAR * w * y), 500.0 * nu / (y * y * w)) ** 2)
         S, div = self._strain(grad)
         bl = lambda u, v: F1 * u + (1.0 - F1) * v  # noqa: E731
+        tiny = float(np.finfo(k.dtype).tiny)
         nut = A1 * k / xp.maximum(A1 * w, S * F2)
-        Pk = rho * (nut * (S * S - (2.0 / 3.0) * div * div) - (2.0 / 3.0) * k * div)
-        Pk = xp.minimum(Pk, 10.0 * BSTAR * rho * k * w)
+        S2_dev = xp.maximum(S * S - (2.0 / 3.0) * div * div, 0.0)
+        Pk_shear = xp.minimum(rho * nut * S2_dev, 10.0 * BSTAR * rho * k * w)
+        Pk = xp.minimum(Pk_shear - (2.0 / 3.0) * rho * k * div, 10.0 * BSTAR * rho * k * w)
         cdt = (1.0 - F1) * 2.0 * rho * SW2 * kw / w
-        Pw = bl(G1, G2) * Pk / nut + cdt
+        # Separate shear and dilatation so Bradshaw's nut limiter does not amplify -(2/3) rho w div(u)
+        Pw = bl(G1, G2) * (Pk_shear / xp.maximum(nut, tiny) - (2.0 / 3.0) * rho * w * div) + cdt
         k_new = self._step(k, kb, rho, mu + bl(SK1, SK2) * self.mut, xp.maximum(Pk, 0.0),
                            BSTAR * rho * w + xp.maximum(-Pk, 0.0) / k, dt, wall_dirichlet=True)
         w_new = self._step(w, wb, rho, mu + bl(SW1, SW2) * self.mut, xp.maximum(Pw, 0.0),
                            bl(B1, B2) * rho * w + xp.maximum(-Pw, 0.0) / w, dt, wall_dirichlet=False)
-        w_wall = 60.0 * nu / (B1 * y * y)
+        w_vis = 6.0 * nu / (B1 * y * y)
+        w_log = xp.sqrt(xp.maximum(k_new, 0.0)) / (BSTAR ** 0.25 * KAPPA * y)
+        w_wall = xp.hypot(w_vis, w_log)
         w_new = xp.where(self.wall_cell, w_wall, w_new)
         k_new = xp.minimum(xp.maximum(k_new, self.k_min), k_max)
         w_new = xp.maximum(w_new, self.w_min)
@@ -156,21 +172,26 @@ class CompressibleSST:
         return g_f, g_b
 
     def _step(self, phi, phib, rho, gamma, Sc, Sp, dt, wall_dirichlet):
-        """Implicit Euler for rho*phi: V rho (phi' - phi)/dt + conv + diff = V (Sc - Sp phi')."""
+        """Implicit Euler in advective form: V rho (phi' - phi)/dt + sum m_f (phi_f - phi_P) - diff = V (Sc - Sp phi').
+
+        Subtracting phi_P * div(m) preserves uniform scalar fields identically even when div(rho u) != 0
+        (transient waves or unconverged steady iterates) and yields an M-matrix diagonal."""
         s, xp, fv = self.s, self.xp, self.s.fv
         P, N, Pb = fv.P, fv.N, fv.Pb
         m, mb = s.mdot_i, s.mdot_b
         g_f, g_b = self._diffusion_coefficients(gamma, self.wall_b & wall_dirichlet)
         mp, mn = xp.maximum(m, 0.0), xp.maximum(-m, 0.0)
-        # explicit residual (outflow positive)
-        flux = m * xp.where(m >= 0, phi[P], phi[N]) - g_f * (phi[N] - phi[P])
-        fb = mb * xp.where(mb >= 0, phi[Pb], phib) - g_b * (phib - phi[Pb])
-        R = fv.Cdiff_d @ flux + fv.Cb_d @ fb - s.V * (Sc - Sp * phi)
-        # diagonal and off-diagonal (upwind + diffusion) coefficients of the delta form
-        D = s.V * rho / dt + s.V * Sp + fv.Cown_d @ (mp + g_f) + fv.Cnei_d @ (mn + g_f) \
-            + fv.Cb_d @ (xp.maximum(mb, 0.0) + g_b)
-        aPN = mn + g_f  # coefficient of dphi_N in P's row (with a minus sign)
-        aNP = mp + g_f
+        mb_in = xp.maximum(-mb, 0.0)
+        aPN = mn + g_f  # coupling of N into P's row
+        aNP = mp + g_f  # coupling of P into N's row
+        # explicit residual (advective upwind + diffusion - sources)
+        R = (fv.Cown_d @ (aPN * (phi[P] - phi[N]))
+             + fv.Cnei_d @ (aNP * (phi[N] - phi[P]))
+             + fv.Cb_d @ ((mb_in + g_b) * (phi[Pb] - phib))
+             - s.V * (Sc - Sp * phi))
+        D = (s.V * rho / dt + s.V * Sp
+             + fv.Cown_d @ aPN + fv.Cnei_d @ aNP
+             + fv.Cb_d @ (mb_in + g_b))
         dphi = -R / D
         for _ in range(self.sweeps):
             dphi = (-R + fv.Cown_d @ (aPN * dphi[N]) + fv.Cnei_d @ (aNP * dphi[P])) / D

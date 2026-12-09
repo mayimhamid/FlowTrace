@@ -32,11 +32,20 @@ class GasModel:
 
     gamma: float = 1.4
     R: float = 287.0  # J/(kg K)
-    mu: float = 1.7894e-5  # Pa s (Fluent's default for air)
+    mu: float = 1.7894e-5  # Pa s (Fluent's constant-viscosity default for air at 288.16 K)
     prandtl: float = 0.72
     sutherland: bool = False
+    mu_ref: Optional[float] = None  # Pa s at t_ref; defaults to 1.716e-5 for air at 273.11 K
     t_ref: float = 273.11
     s_const: float = 110.56
+
+    @property
+    def sutherland_mu_ref(self) -> float:
+        if self.mu_ref is not None:
+            return self.mu_ref
+        if abs(self.t_ref - 273.11) < 1e-6 and abs(self.mu - 1.7894e-5) < 1e-12:
+            return 1.716e-5
+        return self.mu
 
     @property
     def cp(self) -> float:

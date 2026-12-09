@@ -4,7 +4,7 @@ Conservative variables Q = (rho, rho u, rho E) on cell centres of any polygonal 
 mesh (2-D, 3-D, or 2-D axisymmetric with x the axis and y the radius, as in Fluent).
 
 * inviscid flux: HLLC (Toro), wave speeds from Roe averages (Einfeldt);
-* second order: MUSCL reconstruction of the primitive variables (rho, u, p) with
+* second order: MUSCL reconstruction of the primitive variables (T, u, p) with
   least-squares gradients and a Venkatakrishnan (or Barth-Jespersen) limiter, falling back
   to first order on any face where the reconstruction would lose positivity;
 * viscous flux (optional): constant or Sutherland viscosity, face gradients from averaged cell
@@ -184,9 +184,11 @@ class CompressibleSolver:
         # cell size for the limiter threshold and the viscous spectral radius
         self.h = fv.vol ** (1.0 / dim)
         self.d_len = xp.sqrt(xp.sum(fv.d * fv.d, axis=1))
-        self.db_len = xp.maximum(xp.abs(xp.sum(fv.db * self.n_b, axis=1)), 1e-300)
+        self._tiny = float(np.finfo(self.dtype).tiny)
+        self.db_len = xp.maximum(xp.abs(xp.sum(fv.db * self.n_b, axis=1)), self._tiny)
         self._build_boundaries()
         self.low_mach = getattr(case, "low_mach", False)
+        self._dual_dt = float(case.dt) if (case.time == "transient" and case.dt is not None) else None
         self.u_cut_ratio = getattr(case, "u_cut_ratio", 1e-4)
         self.preconditioner = WeissSmithLowMachPreconditioner(self.gamma, self.u_cut_ratio)
         self.flux_kernel = self._pick_flux_kernel()
@@ -303,27 +305,33 @@ class CompressibleSolver:
         # slip wall / symmetry / axis: mirror the normal velocity
         um = u - 2.0 * un[:, None] * n
         out = put(code == SLIP, rho, um, p)
-        # no-slip wall: reflect the velocity; isothermal walls fix T at the face
-        Tw = xp.where(self.is_iso, self.bc_wallT, p / (rho * R))
-        Tg = xp.where(self.is_iso, xp.maximum(2.0 * Tw - p / (rho * R), 0.5 * Tw), p / (rho * R))
-        out = put(code == WALL, p / (R * Tg), -u, p)
-        # pressure outlet: static p when subsonic, extrapolate when supersonic; backflow at T
+        # no-slip wall: reflect the velocity with the cell's own density, so the HLLC contact speed is
+        # exactly zero and no mass or convective enthalpy crosses the wall. (An isothermal ghost
+        # density p / (R T_g) differs from rho, makes S_L != -S_R and pumps mass through the wall.)
+        # The wall temperature enters through the face state and the viscous flux (_wall_face_state).
+        out = put(code == WALL, rho, -u, p)
+        # pressure outlet: static p when subsonic, extrapolate when supersonic; backflow at T (total)
+        # with zero tangential velocity so entering characteristics do not amplify shear
         sup = un >= c
+        back = un < 0
         p_o = xp.where(sup, p, self.bc_p)
-        r_o = xp.where(un < 0, p_o / (R * self.bc_T), rho * (p_o / p) ** (1.0 / g))  # isentropic to p_out
-        out = put(code == P_OUT, r_o, u, p_o)
+        T_bf = xp.maximum(self.bc_T - 0.5 * un * un / self.case.gas.cp, 0.1 * self.bc_T)
+        r_o = xp.where(back, p_o / (R * T_bf), rho * (p_o / p) ** (1.0 / g))  # isentropic to p_out
+        u_o = xp.where(back[:, None], un[:, None] * n, u)
+        out = put(code == P_OUT, r_o, u_o, p_o)
         # pressure inlet (subsonic): total enthalpy and entropy of the reservoir come in, the Riemann
         # invariant J = q - 2c/(gamma-1) of the wave running upstream comes out of the interior
-        # (q: speed into the domain along the inward normal). Eliminating q from
-        # c0^2 = c^2 + (gamma-1)/2 q^2 gives a quadratic for the boundary speed of sound. Taking the
-        # static pressure of the interior cell instead (the earlier form) is not a characteristic
-        # condition: it switched between a subsonic and a "supersonic" branch from one iteration to
-        # the next and left the inlet mass flow in a period-2 cycle that never met the outlet's.
+        # (q = V cos(alpha): speed into the domain along the inward normal, cos(alpha) = -d_in . n).
+        # Eliminating V = q / cos(alpha) from c0^2 = c^2 + (gamma-1)/2 V^2 gives a quadratic for c_in.
         c0sq = g * R * self.bc_T0
         J = -un - 2.0 * c / (g - 1.0)
-        qa = (g + 1.0) / (g - 1.0)
-        disc = xp.maximum(4.0 * J * J - 4.0 * qa * (0.5 * (g - 1.0) * J * J - c0sq), 0.0)
-        c_in = (-2.0 * J + xp.sqrt(disc)) / (2.0 * qa)
+        ca = xp.maximum(-xp.sum(self.bc_dir * n, axis=1), 1e-6)
+        inv_ca2 = 1.0 / (ca * ca)
+        qa = 1.0 + 2.0 * inv_ca2 / (g - 1.0)
+        bq = 2.0 * J * inv_ca2
+        cq = 0.5 * (g - 1.0) * J * J * inv_ca2 - c0sq
+        disc = xp.maximum(bq * bq - 4.0 * qa * cq, 0.0)
+        c_in = (-bq + xp.sqrt(disc)) / (2.0 * qa)
         # between stagnation (q = 0, c = c0) and sonic inflow; a supersonic inlet takes the given static p
         c_sonic = xp.sqrt(2.0 * c0sq / (g + 1.0))
         c_in = xp.clip(c_in, c_sonic, xp.sqrt(c0sq))
@@ -373,51 +381,52 @@ class CompressibleSolver:
                                ((E + p) * un)[:, None]], axis=1)
 
     def _hllc(self, WL, WR, n, beta=None):
-        """HLLC flux per unit area (Toro 2009, ch. 10) with Einfeldt / Roe wave-speed estimates."""
+        """HLLC flux per unit area (Toro 2009, ch. 10) with Einfeldt / Roe wave-speed estimates.
+
+        When ``self.low_mach`` is enabled, applies the Thornber, Mockett & Drikakis (2008)
+        velocity-difference scaling z = sqrt(max(beta_L, beta_R)) while retaining the physical
+        acoustic wave speeds SL, SR so S_L <= S_M <= S_R and positivity of star states hold."""
         xp, g, d = self.xp, self.gamma, self.dim
+        tiny = float(np.finfo(WL.dtype).tiny)
         rL, uL, pL = WL[:, 0], WL[:, 1:1 + d], WL[:, -1]
         rR, uR, pR = WR[:, 0], WR[:, 1:1 + d], WR[:, -1]
-        unL, unR = xp.sum(uL * n, axis=1), xp.sum(uR * n, axis=1)
         cL, cR = xp.sqrt(g * pL / rL), xp.sqrt(g * pR / rR)
+        if self.low_mach:
+            if beta is None:
+                beta_L = xp.clip(xp.sum(uL**2, axis=1) / cL**2, 1e-5, 1.0)
+                beta_R = xp.clip(xp.sum(uR**2, axis=1) / cR**2, 1e-5, 1.0)
+            else:
+                beta_L, beta_R = beta
+            z = xp.sqrt(xp.clip(xp.maximum(beta_L, beta_R), 0.0, 1.0))[:, None]
+            uL_eff = 0.5 * ((1.0 + z) * uL + (1.0 - z) * uR)
+            uR_eff = 0.5 * ((1.0 + z) * uR + (1.0 - z) * uL)
+            WL_eff = xp.concatenate([rL[:, None], uL_eff, pL[:, None]], axis=1)
+            WR_eff = xp.concatenate([rR[:, None], uR_eff, pR[:, None]], axis=1)
+            uL, uR = uL_eff, uR_eff
+        else:
+            WL_eff, WR_eff = WL, WR
+        unL, unR = xp.sum(uL * n, axis=1), xp.sum(uR * n, axis=1)
         EL = pL / (g - 1.0) + 0.5 * rL * xp.sum(uL * uL, axis=1)
         ER = pR / (g - 1.0) + 0.5 * rR * xp.sum(uR * uR, axis=1)
         sl, sr = xp.sqrt(rL), xp.sqrt(rR)
         w = sl / (sl + sr)
         u_roe = w[:, None] * uL + (1.0 - w)[:, None] * uR
         H_roe = w * (EL + pL) / rL + (1.0 - w) * (ER + pR) / rR
-        c_roe = xp.sqrt(xp.maximum((g - 1.0) * (H_roe - 0.5 * xp.sum(u_roe * u_roe, axis=1)), 1e-30))
+        c_roe = xp.sqrt(xp.maximum((g - 1.0) * (H_roe - 0.5 * xp.sum(u_roe * u_roe, axis=1)), tiny))
         un_roe = xp.sum(u_roe * n, axis=1)
-        if self.low_mach and self.case.time != "transient":
-            if beta is None:
-                beta_L = xp.clip(xp.sum(uL**2, axis=1) / cL**2, 1e-5, 1.0)
-                beta_R = xp.clip(xp.sum(uR**2, axis=1) / cR**2, 1e-5, 1.0)
-            else:
-                beta_L, beta_R = beta
-            beta_roe = xp.maximum(beta_L, beta_R)
-
-            unL_p = 0.5 * (1.0 + beta_L) * unL
-            cL_p = 0.5 * xp.sqrt(((1.0 - beta_L) * unL) ** 2 + 4.0 * beta_L * cL**2)
-
-            unR_p = 0.5 * (1.0 + beta_R) * unR
-            cR_p = 0.5 * xp.sqrt(((1.0 - beta_R) * unR) ** 2 + 4.0 * beta_R * cR**2)
-
-            un_roe_p = 0.5 * (1.0 + beta_roe) * un_roe
-            c_roe_p = 0.5 * xp.sqrt(((1.0 - beta_roe) * un_roe) ** 2 + 4.0 * beta_roe * c_roe**2)
-
-            SL = xp.minimum(unL_p - cL_p, un_roe_p - c_roe_p)
-            SR = xp.maximum(unR_p + cR_p, un_roe_p + c_roe_p)
-        else:
-            SL = xp.minimum(unL - cL, un_roe - c_roe)
-            SR = xp.maximum(unR + cR, un_roe + c_roe)
+        SL = xp.minimum(unL - cL, un_roe - c_roe)
+        SR = xp.maximum(unR + cR, un_roe + c_roe)
         den = rL * (SL - unL) - rR * (SR - unR)
-        SM = (pR - pL + rL * unL * (SL - unL) - rR * unR * (SR - unR)) / xp.where(den == 0, 1e-300, den)
-        FL = self._euler_flux(WL, n)
-        FR = self._euler_flux(WR, n)
+        SM = (pR - pL + rL * unL * (SL - unL) - rR * unR * (SR - unR)) / xp.where(xp.abs(den) > tiny, den, 1.0)
+        FL = self._euler_flux(WL_eff, n)
+        FR = self._euler_flux(WR_eff, n)
 
         def star(r, u, p, un, E, S):
-            coef = r * (S - un) / xp.where(S == SM, 1e-300, S - SM)
+            dS = S - SM
+            coef = r * (S - un) / xp.where(xp.abs(dS) > tiny, dS, 1.0)
             mom = coef[:, None] * (u + (SM - un)[:, None] * n)
-            ene = coef * (E / r + (SM - un) * (SM + p / (r * xp.where(S == un, 1e-300, S - un))))
+            dSu = S - un
+            ene = coef * (E / r + (SM - un) * (SM + p / (r * xp.where(xp.abs(dSu) > tiny, dSu, 1.0))))
             return xp.concatenate([coef[:, None], mom, ene[:, None]], axis=1)
 
         QL = xp.concatenate([rL[:, None], rL[:, None] * uL, EL[:, None]], axis=1)
@@ -429,7 +438,7 @@ class CompressibleSolver:
 
     def _pick_flux_kernel(self) -> str:
         """native C++/OpenMP (NumPy, FP64), CUDA (CuPy, FP64) or the vectorised array code."""
-        if self.low_mach and self.case.time != "transient":
+        if self.low_mach:
             return "array"
         if self.dtype != np.float64:
             return "array"
@@ -457,9 +466,19 @@ class CompressibleSolver:
         g = self.case.gas
         if not g.sutherland:
             return g.mu + 0.0 * T
-        return g.mu * (T / g.t_ref) ** 1.5 * (g.t_ref + g.s_const) / (T + g.s_const)
+        return g.sutherland_mu_ref * (T / g.t_ref) ** 1.5 * (g.t_ref + g.s_const) / (T + g.s_const)
 
     # ------------------------------------------------------------------ residual
+    def _face_state(self, WP_b, Wg):
+        """Primitive state on the boundary faces: the mean of cell and ghost, except on no-slip walls,
+        where u = 0, p = p_P and T is the prescribed wall temperature (isothermal) or T_P (adiabatic)."""
+        xp = self.xp
+        Wf = 0.5 * (WP_b + Wg)
+        p = WP_b[:, -1]
+        Tw = xp.where(self.is_iso, self.bc_wallT, p / (WP_b[:, 0] * self.R))
+        Wf[:, 0] = xp.where(self.bcode == WALL, p / (self.R * Tw), Wf[:, 0])
+        return Wf
+
     def _gradients(self, W, Wface_b):
         """Least-squares gradients (nc, nvar, dim) of the primitive variables."""
         xp = self.xp
@@ -473,18 +492,20 @@ class CompressibleSolver:
             _scatter_max(xp, Wmax, idx, other)
             _scatter_min(xp, Wmin, idx, other)
         phi = xp.ones_like(W)
-        dW_range = xp.maximum(xp.max(Wmax, axis=0) - xp.min(Wmin, axis=0), 1e-30)
+        tiny = float(np.finfo(W.dtype).tiny)  # 1e-300 is 0 in fp32 and turned 0/0 into NaN
+        dW_range = xp.maximum(xp.max(Wmax, axis=0) - xp.min(Wmin, axis=0), math.sqrt(tiny))
         for cells, dx in ((P, fv.dP_f), (N, fv.dN_f), (Pb, fv.db)):
             d2 = xp.einsum("fkd,fd->fk", grad[cells], dx)
             d1 = xp.where(d2 > 0, Wmax[cells] - W[cells], Wmin[cells] - W[cells])
             if self.case.limiter == "barth":
-                ph = xp.where(xp.abs(d2) > 1e-300, xp.minimum(1.0, d1 / xp.where(d2 == 0, 1e-300, d2)), 1.0)
+                ph = xp.where(xp.abs(d2) > tiny, xp.minimum(1.0, d1 / xp.where(xp.abs(d2) > tiny, d2, 1.0)), 1.0)
             else:  # Venkatakrishnan, threshold scaled with the variable's global range
                 eps2 = (self.case.venkat_k * self.h[cells] / self._L) ** 3
                 eps2 = eps2[:, None] * dW_range[None, :] ** 2
-                num = (d1 ** 2 + eps2) * d2 + 2.0 * d2 ** 2 * d1
-                den = d2 * (d1 ** 2 + 2.0 * d2 ** 2 + d1 * d2 + eps2)
-                ph = xp.where(xp.abs(d2) > 1e-300, num / xp.where(den == 0, 1e-300, den), 1.0)
+                # common factor d2 cancelled analytically: no removable 0/0 at d2 = 0
+                num = d1 ** 2 + eps2 + 2.0 * d2 * d1
+                den = d1 ** 2 + 2.0 * d2 ** 2 + d1 * d2 + eps2
+                ph = xp.where(den > 0, num / xp.where(den > 0, den, 1.0), 1.0)
             _scatter_min(xp, phi, cells, xp.clip(ph, 0.0, 1.0))
         return phi
 
@@ -495,7 +516,7 @@ class CompressibleSolver:
         P, N, Pb = fv.P, fv.N, fv.Pb
         WP_b = W[Pb]
         Wg = self._ghost(WP_b)
-        Wface_b = 0.5 * (WP_b + Wg)
+        Wface_b = self._face_state(WP_b, Wg)
         grad = None
         if self.case.order == 2 or self.case.viscous:
             grad = self._gradients(W, Wface_b)
@@ -531,7 +552,7 @@ class CompressibleSolver:
         else:
             WL, WR, WbL, Wgb = W[P], W[N], WP_b, Wg
         beta_i = beta_b = None
-        if self.low_mach and self.case.time != "transient":
+        if self.low_mach:
             beta = self._low_mach_beta(W)
             beta_i, beta_b = (beta[P], beta[N]), (beta[Pb], beta[Pb])
         F = self._flux(WL, WR, self.n_i, self.A_i, beta_i)
@@ -616,29 +637,39 @@ class CompressibleSolver:
             mut = self._smagorinsky(W, gu)
         mut_f = None if mut is None else 0.5 * (mut[P] + mut[N])
         Fv = self._tau_flux(gu_f, gT_f, u_f, T_f, self.n_i, r_f, mut_f)
-        # boundary faces: one-sided gradients towards the face value
+        # boundary faces: correct strictly along n_b so skewed faces do not pollute tangential
+        # wall derivatives while keeping grad_b . db = phi_fb - phi_P exact
         Tb_g = Wg[:, -1] / (Wg[:, 0] * R)
-        Tf_b = 0.5 * (T[Pb] + Tb_g)
+        Tf_b = xp.where(self.bcode == WALL, Wface_b[:, -1] / (Wface_b[:, 0] * R), 0.5 * (T[Pb] + Tb_g))
         uf_b = 0.5 * (WP_b[:, 1:1 + d] + Wg[:, 1:1 + d])
-        dbl2 = xp.sum(fv.db * fv.db, axis=1)
-        gu_b = gu[Pb] + ((uf_b - W[Pb, 1:1 + d] - xp.sum(gu[Pb] * fv.db[:, None, :], axis=-1)) / dbl2[:, None])[..., None] \
-            * fv.db[:, None, :]
-        gT_b = gT[Pb] + ((Tf_b - T[Pb] - xp.sum(gT[Pb] * fv.db, axis=1)) / dbl2)[:, None] * fv.db
+        gu_b = gu[Pb] + ((uf_b - W[Pb, 1:1 + d] - xp.sum(gu[Pb] * fv.db[:, None, :], axis=-1)) / self.db_len[:, None])[..., None] \
+            * self.n_b[:, None, :]
+        gT_b = gT[Pb] + ((Tf_b - T[Pb] - xp.sum(gT[Pb] * fv.db, axis=1)) / self.db_len)[:, None] * self.n_b
         adiabatic = (self.bcode == WALL) & ~self.is_iso
         gT_b = xp.where(adiabatic[:, None], gT_b - xp.sum(gT_b * self.n_b, axis=1)[:, None] * self.n_b, gT_b)
-        noflux = (self.bcode == SLIP) | (self.bcode == FARFIELD) | (self.bcode == P_OUT)
+        noflux = (self.bcode == FARFIELD) | (self.bcode == P_OUT)
+        slip = self.bcode == SLIP
         rb = fv.xfb[:, 1] if self.case.axisymmetric else None
         mut_b = None if mut is None else xp.where(self.bcode == WALL, 0.0, mut[Pb])
         Fvb = self._tau_flux(gu_b, gT_b, uf_b, Tf_b, self.n_b, rb, mut_b)
-        Fvb = xp.where(noflux[:, None], 0.0 * Fvb, Fvb)  # zero viscous stress on symmetry, far field, outlets
+        # symmetry / slip-wall: zero tangential shear, zero viscous work, zero heat flux,
+        # but retain normal viscous stress tau_nn n_b for exact Navier-Stokes reflection symmetry
+        tn_slip = xp.sum(Fvb[:, 1:1 + d] * self.n_b, axis=1)[:, None] * self.n_b
+        zero_col = xp.zeros((Fvb.shape[0], 1), dtype=Fvb.dtype)
+        Fvb_slip = xp.concatenate([zero_col, tn_slip, zero_col], axis=1)
+        Fvb = xp.where(slip[:, None], Fvb_slip, Fvb)
+        Fvb = xp.where(noflux[:, None], 0.0 * Fvb, Fvb)
         return Fv, Fvb
 
     def _smagorinsky(self, W, gu=None):
+        xp = self.xp
         if gu is None:
             interior = W[self.fv.Pb]
-            gu = self._gradients(W, 0.5 * (interior + self._ghost(interior)))[:, 1:-1, :]
+            gu = self._gradients(W, self._face_state(interior, self._ghost(interior)))[:, 1:-1, :]
         strain = 0.5 * (gu + gu.swapaxes(1, 2))
-        return W[:, 0] * (0.17 * self.fv.vol ** (1/3)) ** 2 * self.xp.sqrt(2 * (strain**2).sum(axis=(1, 2)))
+        div = xp.einsum("cii->c", gu)
+        s2_dev = xp.maximum(2.0 * (strain**2).sum(axis=(1, 2)) - (2.0 / 3.0) * div * div, 0.0)
+        return W[:, 0] * (0.17 * self.fv.vol ** (1.0 / 3.0)) ** 2 * xp.sqrt(s2_dev)
 
     def _tau_flux(self, gu, gT, u, T, n, r=None, mut=None):
         xp, d = self.xp, self.dim
@@ -670,7 +701,16 @@ class CompressibleSolver:
             if self.turb is not None:
                 mu_eff = mu_eff + self.turb.mut
                 p = p + (2.0 / 3.0) * rho * self.turb.k
-        return self.preconditioner.reference_beta(xp, speed2, self.gamma * p / rho, rho, mu_eff, self.h, xp.sqrt(xp.max(speed2)))
+            if self.case.turbulence == "smagorinsky":
+                mu_eff = mu_eff + self._smagorinsky(W)
+        sound2 = self.gamma * p / rho
+        beta = self.preconditioner.reference_beta(xp, speed2, sound2, rho, mu_eff, self.h, xp.sqrt(xp.max(speed2)))
+        if self._dual_dt is not None and self._dual_dt > 0:
+            # Venkateswaran-Merkle unsteady cutoff: beta_u >= (h / (c dt))^2 so acoustic
+            # time steps recover unpreconditioned behavior while convective steps stay O(M^2).
+            unsteady = (self.h / self._dual_dt) ** 2 / sound2
+            beta = xp.minimum(1.0, xp.maximum(beta, unsteady))
+        return beta
 
     def _spectral(self, W):
         """Face spectral radii (|u.n| + c) A (+ viscous part) on interior and boundary faces."""
@@ -679,7 +719,7 @@ class CompressibleSolver:
         c = xp.sqrt(g * W[:, -1] / W[:, 0])
         un_P = xp.abs(xp.sum(W[P, 1:1 + d] * self.n_i, axis=1))
         un_N = xp.abs(xp.sum(W[N, 1:1 + d] * self.n_i, axis=1))
-        if self.low_mach and self.case.time != "transient":
+        if self.low_mach:
             vel = xp.sqrt(xp.sum(W[:, 1:1 + d] ** 2, axis=1))
             beta = self._low_mach_beta(W)
             eff_c = 0.5 * xp.sqrt(((1.0 - beta) * vel) ** 2 + 4.0 * beta * c**2)
@@ -762,13 +802,24 @@ class CompressibleSolver:
             dtg = float(xp.min(dt)) if c.dt is None else float(c.dt)
             dtg = min(dtg, c.t_end - self.time) if c.t_end else dtg
             dt = xp.full(self.nc, dtg, dtype=self.dtype)
-        R, _ = self.residual(Q0)
+        precond = (not global_dt) and self.low_mach
+        k = self.turb.k if self.turb is not None else None
+
+        def stage_rhs(Qs, Rs, Ws):
+            if precond:
+                return self.preconditioner.precondition_residual(Qs, Rs, self._low_mach_beta(Ws), xp=xp, k=k)
+            return Rs
+
+        R, W0 = self.residual(Q0)
         self._record(R)
-        Q1 = Q0 - R * (dt / self.V)[:, None]
-        R1, _ = self.residual(Q1)
-        Q2 = 0.75 * Q0 + 0.25 * (Q1 - R1 * (dt / self.V)[:, None])
-        R2, _ = self.residual(Q2)
-        self.Q = Q0 / 3.0 + (2.0 / 3.0) * (Q2 - R2 * (dt / self.V)[:, None])
+        R0 = stage_rhs(Q0, R, W0)
+        Q1 = Q0 + self._positive(Q0, -R0 * (dt / self.V)[:, None])
+        R1, W1 = self.residual(Q1)
+        R1 = stage_rhs(Q1, R1, W1)
+        Q2 = Q0 + self._positive(Q0, 0.25 * (Q1 - Q0 - R1 * (dt / self.V)[:, None]))
+        R2, W2 = self.residual(Q2)
+        R2 = stage_rhs(Q2, R2, W2)
+        self.Q = Q0 + self._positive(Q0, (2.0 / 3.0) * (Q2 - Q0 - R2 * (dt / self.V)[:, None]))
         if global_dt:
             self.time += float(dt[0])
 
@@ -776,18 +827,21 @@ class CompressibleSolver:
         """Implicit Euler in physical time, Weiss-Smith in pseudo-time."""
         xp, c = self.xp, self.case
         old = self.Q
-        residual, W = self.residual(old)
+        prev_dual_dt = self._dual_dt
+        W = self.prim(old)
         dt_limit, _, _, spectral = self._local_dt(W, c.cfl)
         dt = float(xp.min(dt_limit)) if c.dt is None else float(c.dt)
         dt = min(dt, c.t_end - self.time) if c.t_end else dt
-        physical_diagonal = self.V / dt
-        reference = xp.max(xp.abs(residual), axis=0)
-        state_scale = xp.abs(old)
-        acoustic_momentum = xp.sqrt(self.gamma * W[:, 0] * W[:, -1])
-        state_scale[:, 1:-1] = xp.maximum(state_scale[:, 1:-1], acoustic_momentum[:, None])
-        roundoff = 8.0 * np.finfo(self.dtype).eps * xp.max((physical_diagonal + spectral)[:, None] * state_scale, axis=0)
-        target = c.dual_time_tol * reference + roundoff
+        self._dual_dt = dt
         try:
+            residual, W = self.residual(old)
+            physical_diagonal = self.V / dt
+            reference = xp.max(xp.abs(residual), axis=0)
+            state_scale = xp.abs(old)
+            acoustic_momentum = xp.sqrt(self.gamma * W[:, 0] * W[:, -1])
+            state_scale[:, 1:-1] = xp.maximum(state_scale[:, 1:-1], acoustic_momentum[:, None])
+            roundoff = 8.0 * np.finfo(self.dtype).eps * xp.max((physical_diagonal + spectral)[:, None] * state_scale, axis=0)
+            target = c.dual_time_tol * reference + roundoff
             for iteration in range(c.dual_time_iterations + 1):
                 rhs = residual + physical_diagonal[:, None] * (self.Q - old)
                 if bool(xp.all(xp.max(xp.abs(rhs), axis=0) <= target)):
@@ -799,6 +853,7 @@ class CompressibleSolver:
                 residual, W = self.residual(self.Q)
         except Exception:
             self.Q = old
+            self._dual_dt = prev_dual_dt
             self.residual(old)
             raise
         self._record(residual)
@@ -824,12 +879,10 @@ class CompressibleSolver:
         dt, lam, _, Lc = self._local_dt(W, self.cfl)
         pseudo_diagonal = self.V / dt
         beta = self._low_mach_beta(W) if self.low_mach else None
-        D = pseudo_diagonal + 0.5 * Lc
-        if physical_diagonal is not None:
-            # Increase the implicit pseudo step as beta decreases to keep
-            # the pressure update from stalling against the physical term.
-            pseudo_diagonal = pseudo_diagonal * beta
-            D = pseudo_diagonal + physical_diagonal + 0.5 * Lc
+        # Preconditioned Rusanov carries P(beta)^{-1} on both the pseudo-time derivative and
+        # the artificial dissipation: M_diag = P_tau P(beta)^{-1} + Phi I, where P_tau = V/dtau + 0.5 Lc.
+        P_tau = pseudo_diagonal + 0.5 * Lc
+        D = P_tau if physical_diagonal is None else P_tau + physical_diagonal
         axi = c.axisymmetric
         if axi:
             # The radius-weighted face areas of a cell do not sum to zero: sum_f n_y A_f = planar area.
@@ -844,11 +897,20 @@ class CompressibleSolver:
             FY0 = self._euler_flux(W, ey)
             p0c = W[:, -1]
             cs = xp.sqrt(self.gamma * W[:, -1] / W[:, 0])
-            D = D + (xp.sqrt(xp.sum(W[:, 1:1 + self.dim] ** 2, axis=1)) + cs) * self.vol_planar
+            axi_bound = (xp.sqrt(xp.sum(W[:, 1:1 + self.dim] ** 2, axis=1)) + cs) * self.vol_planar
+            P_tau = P_tau + axi_bound
+            D = D + axi_bound
         k = self.turb.k if self.turb is not None else None
         if beta is not None:
-            # Invert V/dt (Gamma dQ_p/dU) + 0.5 Lc I in conservative variables.
-            diagonal_beta = beta * D / (pseudo_diagonal + (D - pseudo_diagonal) * beta)
+            if physical_diagonal is None:
+                diagonal_beta = beta
+                diss_beta = None  # P(beta) * P(beta)^{-1} = I
+            else:
+                # (P_tau P(beta)^{-1} + Phi I)^{-1} = (1 / D) P(diagonal_beta), and
+                # P(diagonal_beta) * P(beta)^{-1} = P(diss_beta).
+                denom_b = P_tau + beta * physical_diagonal
+                diagonal_beta = beta * D / denom_b
+                diss_beta = D / denom_b
             dQ = -self.preconditioner.precondition_residual(Q, R, diagonal_beta, xp=self.xp, k=k) / D[:, None]
         else:
             dQ = -R / D[:, None]
@@ -863,16 +925,21 @@ class CompressibleSolver:
             WNn = self.prim(Q[N] + dQN, None if k is None else k[N])
             dFN = self._euler_flux(WNn, n) - FN0
             dFP = self._euler_flux(WPn, n) - FP0
-            offP = 0.5 * (dFN * A - lamA * dQN)  # neighbour N in P's row (normal out of P)
-            offN = 0.5 * (-dFP * A - lamA * dQP)  # neighbour P in N's row (normal out of N is -n)
-            rhs = -R - fv.Cown_d @ offP - fv.Cnei_d @ offN
+            rhs_phys = -R - fv.Cown_d @ (0.5 * dFN * A) - fv.Cnei_d @ (-0.5 * dFP * A)
+            rhs_diss = fv.Cown_d @ (0.5 * lamA * dQN) + fv.Cnei_d @ (0.5 * lamA * dQP)
             if axi:
                 Wn = self.prim(Q + dQ)
                 own = 0.5 * (self._euler_flux(Wn, ey) - FY0) * vp
                 own[:, 2] -= (Wn[:, -1] - p0c) * self.vol_planar
-                rhs = rhs - own
+                rhs_phys = rhs_phys - own
             if beta is not None:
-                rhs = self.preconditioner.precondition_residual(Q, rhs, diagonal_beta, xp=self.xp, k=k)
+                rhs = self.preconditioner.precondition_residual(Q, rhs_phys, diagonal_beta, xp=self.xp, k=k)
+                if diss_beta is not None:
+                    rhs = rhs + self.preconditioner.precondition_residual(Q, rhs_diss, diss_beta, xp=self.xp, k=k)
+                else:
+                    rhs = rhs + rhs_diss
+            else:
+                rhs = rhs_phys + rhs_diss
             dQ = rhs / D[:, None]
         self.Q = Q + self._positive(Q, dQ)
 
@@ -943,12 +1010,13 @@ class CompressibleSolver:
         return self.fv.to_original(self.fv.geometry.cell_centre)
 
     def mass_balance(self) -> dict:
-        """Mass flow out of every boundary zone (kg/s per radian in axisymmetric cases)."""
+        """Mass flow out of every boundary zone (kg/s per radian in axisymmetric cases).
+
+        Uses the discrete boundary fluxes of the residual itself (second-order reconstruction and
+        low-Mach scaling included), so a converged run balances to round-off."""
         fv = self.fv
-        W = self.prim(self.Q)
-        WP = W[fv.Pb]
-        Fb = self._hllc(WP, self._ghost(WP), self.n_b)[:, 0] * self.A_b
-        Fh = self.be.to_numpy(Fb)
+        self.residual(self.Q)
+        Fh = self.be.to_numpy(self.mdot_b)
         out = {}
         for z in self.mesh.boundary_zones():
             m = fv.bzone == z.id

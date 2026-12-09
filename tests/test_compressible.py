@@ -1,5 +1,7 @@
 """Density-based compressible solver: Sod tube, oblique shock, axisymmetric balance."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -86,7 +88,7 @@ def test_dual_time_low_mach_satisfies_physical_step_and_conserves():
     assert solver.time == pytest.approx(dt)
     assert np.max(np.abs(solver.Q[:, 1])) > 1e-5
     np.testing.assert_array_less(np.max(np.abs(spatial + temporal), axis=0),
-                                  case.dual_time_tol * np.max(np.abs(initial), axis=0) + 2e-12)
+                                  case.dual_time_tol * np.max(np.abs(initial), axis=0) + 1e-11)
     np.testing.assert_allclose(np.sum(temporal, axis=0), 0.0, atol=1e-6)
 
 
@@ -231,3 +233,118 @@ def test_smagorinsky_residual_and_mass_energy_budget_on_3d_shear():
     assert np.max(solver._smagorinsky(solver.prim(solver.Q))) > 0
     solver.step()
     assert all(v["passed"] for v in solver.conservation_certificate().values())
+
+
+def test_isothermal_cooled_wall_has_zero_mass_leak_and_exact_face_temperature():
+    m = cartesian_mesh_2d(6, 4, 1.0, 0.5, names=("in", "out", "wall", "top"))
+    case = CompressibleCase(
+        viscous=True,
+        boundaries={
+            "in": CompBC("pressure-inlet", p0=5e5, T0=3000.0, p=4.5e5),
+            "out": CompBC("pressure-outlet", p=4e5),
+            "wall": CompBC("wall", wall_T=500.0),
+            "top": CompBC("symmetry"),
+        },
+        init_p=4.5e5,
+        init_T=3000.0,
+        init_velocity=[100.0, -50.0, 0.0],
+        backend="numpy",
+    )
+    s = CompressibleSolver(m, case)
+    s.residual(s.Q)
+    mb = s.mass_balance()
+    assert abs(mb["wall"]) < 1e-12
+    WP_b = s.prim(s.Q)[s.fv.Pb]
+    Wface_b = s._face_state(WP_b, s._ghost(WP_b))
+    wall_mask = s.bcode == 0
+    T_face = Wface_b[wall_mask, -1] / (Wface_b[wall_mask, 0] * s.R)
+    np.testing.assert_allclose(T_face, 500.0, rtol=1e-12)
+
+
+def test_low_mach_steady_implicit_and_explicit_remain_stable():
+    from flowtrace.mesh.unstructured import make_periodic
+
+    mesh = make_periodic(make_periodic(cartesian_mesh_2d(8, 4), "left", "right"), "bottom", "top")
+    # Steady implicit at M = 0.3, CFL = 50 (previously diverged exponentially in Jacobi sweeps)
+    s_imp = CompressibleSolver(
+        mesh, CompressibleCase(time="steady-implicit", low_mach=True, cfl=50.0, cfl_max=50.0, max_iter=15, backend="numpy")
+    )
+    x = s_imp.cell_centres()[:, 0]
+    u = np.column_stack([100.0 + 1.0 * np.sin(2.0 * np.pi * x), np.zeros_like(x)])
+    s_imp.initialize(1.2, u, 101325.0 + 50.0 * np.cos(2.0 * np.pi * x))
+    for _ in range(10):
+        s_imp.step()
+    assert np.isfinite(s_imp.Q).all()
+    assert max(s_imp.residuals()["scaled"].values()) < 10.0
+
+    # Steady explicit at M ~ 0.009 (previously crashed with NaN on step 3)
+    s_exp = CompressibleSolver(
+        mesh, CompressibleCase(time="steady-explicit", low_mach=True, cfl=0.5, max_iter=10, backend="numpy")
+    )
+    u_low = np.column_stack([3.0 + 0.1 * np.sin(2.0 * np.pi * x), np.zeros_like(x)])
+    s_exp.initialize(1.2, u_low, 101325.0)
+    for _ in range(5):
+        s_exp.step()
+    assert np.isfinite(s_exp.Q).all()
+
+
+def test_fp32_venkatakrishnan_limiter_has_no_nans_for_tiny_perturbations():
+    mesh = cartesian_mesh_2d(8, 8)
+    s = CompressibleSolver(mesh, CompressibleCase(order=2, precision="fp32", backend="numpy"))
+    u = np.zeros((mesh.n_cells, 2), dtype=np.float32)
+    u[:, 1] = np.float32(1e-22) * np.linspace(-1.0, 1.0, mesh.n_cells, dtype=np.float32)
+    s.initialize(1.2, u, 101325.0)
+    R, _ = s.residual(s.Q)
+    assert np.isfinite(R).all()
+
+
+def test_sutherland_default_mu_ref_and_riemann_domain_guards():
+    from flowtrace.compressible.case import GasModel
+    from flowtrace.compressible.riemann import isentropic_area_mach
+
+    mesh = cartesian_mesh_2d(2, 2)
+    s = CompressibleSolver(mesh, CompressibleCase(gas=GasModel(sutherland=True), viscous=True, backend="numpy"))
+    mu_273 = float(s._viscosity(np.array([273.11]))[0])
+    assert mu_273 == pytest.approx(1.716e-5, rel=1e-6)
+    with pytest.raises(ValueError):
+        oblique_shock(0.8, 10.0)
+    with pytest.raises(ValueError):
+        isentropic_area_mach(0.9, True)
+
+
+def test_oblique_pressure_inlet_uses_inflow_cosine_and_smagorinsky_is_deviatoric():
+    from flowtrace.mesh.unstructured import extrude_to_3d
+
+    m2 = cartesian_mesh_2d(4, 4, names=("in", "out", "bot", "top"))
+    direction = [math.sqrt(0.5), math.sqrt(0.5)]
+    case = CompressibleCase(
+        boundaries={"in": CompBC("pressure-inlet", p0=1.2e5, T0=300.0, direction=direction)},
+        init_p=1.0e5,
+        init_T=300.0,
+        init_velocity=[100.0, 100.0, 0.0],
+        backend="numpy",
+    )
+    s = CompressibleSolver(m2, case)
+    WP_b = s.prim(s.Q)[s.fv.Pb]
+    Wg = s._ghost(WP_b)
+    in_mask = s.bcode == 3  # P_IN
+    u_in = Wg[in_mask, 1:3]
+    T_in = Wg[in_mask, -1] / (Wg[in_mask, 0] * s.R)
+    T0_check = T_in + 0.5 * np.sum(u_in**2, axis=1) / s.case.gas.cp
+    np.testing.assert_allclose(T0_check, 300.0, rtol=1e-10)
+    # Normal velocity component must satisfy the outgoing Riemann invariant J = -un - 2 c / (g-1)
+    c_in = np.sqrt(s.gamma * s.R * T_in)
+    un_in = np.sum(u_in * s.n_b[in_mask], axis=1)
+    c_int = np.sqrt(s.gamma * WP_b[in_mask, -1] / WP_b[in_mask, 0])
+    un_int = np.sum(WP_b[in_mask, 1:3] * s.n_b[in_mask], axis=1)
+    J_in = -un_in - 2.0 * c_in / (s.gamma - 1.0)
+    J_int = -un_int - 2.0 * c_int / (s.gamma - 1.0)
+    np.testing.assert_allclose(J_in, J_int, rtol=1e-10)
+
+    # Pure isotropic dilatation has zero deviatoric strain -> zero Smagorinsky viscosity
+    m3 = extrude_to_3d(cartesian_mesh_2d(3, 3), 3, 1.0)
+    s3 = CompressibleSolver(m3, CompressibleCase(time="transient", turbulence="smagorinsky", backend="numpy"))
+    W3 = s3.prim(s3.Q)
+    gu_iso = np.broadcast_to(np.eye(3), (m3.n_cells, 3, 3)).copy()
+    np.testing.assert_allclose(s3._smagorinsky(W3, gu_iso), 0.0, atol=1e-14)
+

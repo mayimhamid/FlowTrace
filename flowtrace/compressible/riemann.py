@@ -92,6 +92,10 @@ def sample(x, t, left, right, x0=0.5, gamma=1.4):
 
 def oblique_shock(mach: float, theta_deg: float, gamma: float = 1.4):
     """Weak attached oblique shock: (beta_deg, p2/p1, rho2/rho1, M2) for wedge half-angle theta."""
+    if mach <= 1.0:
+        raise ValueError(f"oblique shock requires supersonic Mach > 1 (got {mach})")
+    if theta_deg <= 0.0:
+        raise ValueError(f"oblique shock requires positive wedge angle (got {theta_deg})")
     th = np.radians(theta_deg)
     g, M = gamma, mach
     lo, hi = np.arcsin(1.0 / M) + 1e-9, np.radians(90.0)
@@ -120,6 +124,10 @@ def oblique_shock(mach: float, theta_deg: float, gamma: float = 1.4):
 
 def isentropic_area_mach(area_ratio: float, supersonic: bool, gamma: float = 1.4) -> float:
     """Mach number for A/A* (quasi-1-D isentropic nozzle flow)."""
+    if area_ratio < 1.0:
+        raise ValueError(f"isentropic area ratio A/A* must be >= 1 (got {area_ratio})")
+    if area_ratio == 1.0:
+        return 1.0
     g = gamma
     f = lambda M: 1 / M * ((2 / (g + 1)) * (1 + (g - 1) / 2 * M ** 2)) ** ((g + 1) / (2 * (g - 1))) - area_ratio  # noqa
     a, b = (1.0, 50.0) if supersonic else (1e-8, 1.0)

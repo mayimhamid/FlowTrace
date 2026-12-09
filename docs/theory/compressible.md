@@ -14,7 +14,7 @@ results for them come from its density-based solver.
 |---|---|
 | Unknowns | conservative `Q = (ρ, ρu, ρE)` at cell centres |
 | Inviscid flux | HLLC (Toro 2009, ch. 10), wave speeds from Roe averages (Einfeldt) |
-| Second order | MUSCL on primitive `(ρ, u, p)` with least-squares gradients and a Venkatakrishnan (default, `K = 5`) or Barth–Jespersen limiter; a face falls back to first order when the reconstruction would make ρ or p negative |
+| Second order | MUSCL on primitive `(T, u, p)` (converted back via `ρ = p / (R T)`) with least-squares gradients and a Venkatakrishnan (default, `K = 5`) or Barth–Jespersen limiter; a face falls back to first order when the reconstruction would make T or p non-positive |
 | Viscous flux | constant or Sutherland viscosity, face gradients from averaged cell gradients with a directional correction, Fourier heat flux at constant Prandtl number |
 | Axisymmetric | radius-weighted face areas and volumes, plus the source `p − 2μ(v/r − ∇·u/3)` in the radial momentum equation |
 | Steady time stepping | implicit Euler with a local time step: the first-order Rusanov Jacobian is applied matrix-free with Jacobi sweeps, CFL ramped from `cfl` up to `cfl_max` while the residual falls |

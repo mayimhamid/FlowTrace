@@ -30,15 +30,25 @@ def physical_checks(solver) -> List[dict]:
     net = abs(sum(mb.values()))
     rel = net / inflow if inflow > 0 else net
     out.append({"name": "Global mass balance", "value": rel, "unit": "relative", "pass": bool(rel < 1e-3)})
+    cp = solver.case.gas.cp
     T0 = f["temperature"] * (1.0 + 0.5 * (g - 1.0) * f["mach-number"] ** 2)
+    if "turb-kinetic-energy" in f:
+        T0 = T0 + f["turb-kinetic-energy"] / cp
     specs = solver.zone_specs
     t_in = [s.T0 for s in specs.values() if s.kind == "pressure-inlet"]
     t_in += [s.T * (1.0 + 0.5 * (g - 1.0) * s.mach ** 2) for s in specs.values() if s.kind == "far-field"]
+    t_in += [s.T + 0.5 * float(np.dot(s.velocity, s.velocity)) / cp
+             for s in specs.values() if s.kind in ("velocity-inlet", "supersonic-inlet") and s.velocity is not None]
     iso = any(s.kind == "wall" and s.wall_T is not None for s in specs.values())
     if t_in and not iso:
+        # For viscous Pr != 1 adiabatic boundary layers, Crocco-Busemann recovery can shift local T0
+        # slightly above T0_in (recovery factor r ~ sqrt(Pr) when Pr > 1, or outer-BL overshoot when Pr < 1).
+        rec_tol = 0.05
+        if solver.case.viscous and solver.case.gas.prandtl > 1.0:
+            rec_tol = max(rec_tol, 0.05 + (np.sqrt(solver.case.gas.prandtl) - 1.0) * 0.5)
         over = float(T0.max() / max(t_in) - 1.0)
         out.append({"name": "Total temperature overshoot above the inflow value", "value": over, "unit": "relative",
-                    "pass": bool(over < 0.05)})
+                    "pass": bool(over < rec_tol)})
         mdot_b = h(solver.mdot_b).astype(np.float64)
         Pb = h(solver.fv.Pb)
         outm = mdot_b > 0
